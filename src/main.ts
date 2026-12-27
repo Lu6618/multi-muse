@@ -182,6 +182,19 @@ import {
   stripNoteActionBlocksForDisplay,
 } from "./utils/markdown";
 import {
+  detectSamePlatformGroupConcurrency,
+  findSameExitConflictsForAccount,
+  findSamePlatformExitConflicts,
+  hashPoolNodeIndex,
+  normalizeLocaleInput,
+  renderSameExitWarningBanner,
+  renderSamePlatformGroupWarning,
+  suggestLocaleForTimezone,
+  type GroupConcurrencyMember,
+  type SameExitConflictInfo,
+  type SamePlatformConcurrencyWarning,
+} from "./utils/isolationAudit";
+import {
   computeMediaImgDisplaySize,
   fetchCachedMediaPayload,
   getOrCreateMediaBlobUrl,
@@ -442,15 +455,151 @@ function resolvePoolNodeDisplayName(pool: ProxyPool, nodeId: string | null | und
   return found ? found.name : null;
 }
 
-function hashPoolNodeIndex(accountUuid: string, len: number): number {
-  if (len <= 0) return 0;
-  let hash = 14695981039346656037n;
-  const bytes = new TextEncoder().encode(accountUuid);
-  for (const b of bytes) {
-    hash ^= BigInt(b);
-    hash = (hash * 1099511628211n) & 0xffffffffffffffffn;
+/* --------------------------------------------------------------------------
+ * 防封隔离接线辅助（Wave 2F2）：纯计算在 utils/isolationAudit.ts，这里只做 main.ts 侧的
+ * 目标解析与局部 DOM 刷新（弹窗同出口提示条 / 群聊并发提醒），避免输入期间整屏重绘。
+ * 节点哈希复用 isolationAudit 导出的 `hashPoolNodeIndex`（与 Rust proxy_bridge 逐字节一致）。
+ * -------------------------------------------------------------------------- */
+
+/** 新建 / 编辑账号弹窗草稿的同平台同出口冲突（与 Rust `normalized_proxy_group` 同口径；编辑态带别名与会话 nonce 以展开模板）。 */
+function findModalSameExitConflicts(
+  state: ManagerSnapshot,
+  m: Extract<ModalMode, { kind: "add" | "rename" }>
+): SameExitConflictInfo | null {
+  if (!state) return null;
+  if (m.kind === "rename") {
+    const acc = m.account;
+    return findSamePlatformExitConflicts(state, {
+      providerId: acc.providerId,
+      uuid: acc.uuid,
+      proxyUrl: m.proxyDraft,
+      proxyPoolId: m.proxyPoolIdDraft,
+      proxyPoolNodeId: m.proxyPoolNodeIdDraft,
+      alias: acc.alias,
+      proxySessionNonce: acc.proxySessionNonce,
+    });
   }
-  return Number(hash % BigInt(len));
+  return findSamePlatformExitConflicts(state, {
+    providerId: m.providerId,
+    proxyUrl: m.proxyDraft,
+    proxyPoolId: m.proxyPoolIdDraft,
+    proxyPoolNodeId: m.proxyPoolNodeIdDraft,
+  });
+}
+
+function sameExitConflictSig(conflict: SameExitConflictInfo | null): string {
+  if (!conflict || !conflict.hasConflict) return "";
+  return `${conflict.isDirect ? "direct" : "proxy"}|${conflict.exitLabel}|${conflict.peers.map((p) => p.uuid).join(",")}`;
+}
+
+function concurrencyWarnSig(warn: SamePlatformConcurrencyWarning | null): string {
+  if (!warn) return "";
+  return warn.groups.map((g) => `${g.providerId}:${g.count}:${g.aliases.join(",")}`).join("|");
+}
+
+/** 按内容签名局部刷新提示条容器（签名未变不触碰 DOM，保证输入焦点与光标不跳动）。 */
+function patchWarnSlotHtml(slot: HTMLElement, nextHtml: string, sig: string): void {
+  if (slot.dataset.warnSig === sig) return;
+  slot.dataset.warnSig = sig;
+  slot.innerHTML = nextHtml;
+}
+
+/** 弹窗内手动代理 / 代理池选择变化时，局部刷新 `#modal-same-exit-warn-slot`（不触发整屏重绘）。 */
+function refreshModalSameExitWarnSlot(): void {
+  const slot = document.querySelector<HTMLElement>("#modal-same-exit-warn-slot");
+  if (!slot || !snapshot) return;
+  if (modal.kind !== "add" && modal.kind !== "rename") return;
+  const conflict = findModalSameExitConflicts(snapshot, modal);
+  patchWarnSlotHtml(slot, renderSameExitWarningBanner(conflict, { compact: true }), sameExitConflictSig(conflict));
+}
+
+function resolveProviderShortNameForWarning(state: ManagerSnapshot, pid: ProviderId): string {
+  return localizeProviderShortName(state.providers.find((p) => p.id === pid));
+}
+
+/** 建群 / 编辑群聊弹窗已勾选成员 → 并发检测成员列表（与 groupModals.ts 同口径：Cue 子角色按「账号 · 角色」命名）。 */
+function buildGroupModalConcurrencyMembers(
+  state: ManagerSnapshot,
+  selectedMembers: AccountKey[]
+): GroupConcurrencyMember[] {
+  return selectedMembers.map((m) => {
+    const { baseUuid, roleUid } = parseCueRoleUuid(m.uuid);
+    const acc = state.accounts.find((a) => a.providerId === m.providerId && a.uuid === baseUuid);
+    if (acc && roleUid) {
+      const role = (acc.cueAgents ?? []).find((ag) => ag.agentUid === roleUid);
+      return { providerId: m.providerId, uuid: m.uuid, alias: role ? `${sidebarAccountName(acc)} · ${role.name}` : m.uuid };
+    }
+    return { providerId: m.providerId, uuid: m.uuid, alias: acc ? sidebarAccountName(acc) : m.uuid };
+  });
+}
+
+function detectGroupModalConcurrency(
+  state: ManagerSnapshot,
+  gModal: Extract<ModalMode, { kind: "group" }>
+): SamePlatformConcurrencyWarning | null {
+  return detectSamePlatformGroupConcurrency(
+    buildGroupModalConcurrencyMembers(state, gModal.selectedMembers),
+    (pid) => resolveProviderShortNameForWarning(state, pid)
+  );
+}
+
+/** 与后端 `collect_group_eligible_members_locked` 同口径：已登录、所属平台启用、无页面异常（外部成员以配置存在为准）。 */
+function isGroupMemberDispatchable(state: ManagerSnapshot, key: AccountKey): boolean {
+  const meta = resolveMemberMeta(state, key);
+  if (meta.loggedOut || meta.pageError) return false;
+  if (isExternalProviderId(key.providerId)) return true;
+  return state.providers.find((p) => p.id === key.providerId)?.enabled === true;
+}
+
+/**
+ * 群聊舞台发送区的同平台并发提醒：与后端 `resolve_group_dispatch_targets_locked` 的实际派发口径对齐。
+ * - 评审流串行，不报；
+ * - 可派发成员 = 已登录 + 平台启用 + 无页面异常（外部成员以配置存在为准）；
+ * - 正文 @ 优先：@全体 → 全部可派发成员；否则仅被 @ 的可派发成员；
+ * - 其次点选成员；自动单选通道每类仅选 1 号，不计入并发，只有「仍有可派发成员且不与点选类别冲突」的通道视为有效；
+ * - 都没有：指挥官模式首轮只发指挥官（单账号）不报，其余模式视为全体成员并发。
+ */
+function detectGroupComposerConcurrency(
+  state: ManagerSnapshot,
+  activeGroup: GroupChatRecord,
+  params: {
+    workflowMode: GroupWorkflowMode;
+    draft: string;
+    selectedTargets: AccountKey[];
+    selectedAutoChannelIds: string[];
+    composerMembers: Array<{ key: AccountKey; alias: string; providerShort?: string }>;
+  }
+): SamePlatformConcurrencyWarning | null {
+  if (params.workflowMode === "review") return null;
+  const liveMembers = activeGroup.members.filter((m) => isGroupMemberDispatchable(state, m));
+  const isLive = (k: AccountKey): boolean => liveMembers.some((m) => sameAccountKey(m, k));
+  const inline = extractComposerAtMentions(params.draft, params.composerMembers);
+  let targetKeys: AccountKey[];
+  if (inline.hasMention) {
+    targetKeys = inline.isAll ? liveMembers : inline.targets.filter(isLive);
+  } else {
+    const selected = params.selectedTargets.filter((k) => activeGroup.members.some((m) => sameAccountKey(m, k)));
+    // 有效自动通道：与点选成员类别互斥（同 submitGroupMessage），且该类别下仍有可派发成员；残留的失效通道 ID 不再触发点选分支。
+    const selectedCats = new Set(selected.map((k) => resolveMemberCategory(state, k).id));
+    const validAutoChannelIds = params.selectedAutoChannelIds.filter(
+      (catId) =>
+        !selectedCats.has(catId) &&
+        liveMembers.some((m) => resolveMemberCategory(state, m).id === catId)
+    );
+    if (selected.length > 0 || validAutoChannelIds.length > 0) {
+      targetKeys = selected.filter(isLive);
+    } else if (params.workflowMode === "commander") {
+      return null;
+    } else {
+      targetKeys = liveMembers;
+    }
+  }
+  const members: GroupConcurrencyMember[] = targetKeys.map((k) => ({
+    providerId: k.providerId,
+    uuid: k.uuid,
+    alias: resolveMemberMeta(state, k).alias,
+  }));
+  return detectSamePlatformGroupConcurrency(members, (pid) => resolveProviderShortNameForWarning(state, pid));
 }
 
 function resolveAccountPoolSummary(
@@ -870,6 +1019,7 @@ async function openAddModalForProvider(targetPid: ProviderId): Promise<void> {
     proxyPoolIdDraft: "",
     proxyPoolNodeIdDraft: "",
     timezoneDraft: "",
+    localeDraft: "",
     cookieDraft: "",
   });
 }
@@ -3452,7 +3602,7 @@ async function applyPoolsAccountRoutePick(
   let saved: AccountRecord | undefined;
   try {
     snapshot = await invoke<ManagerSnapshot>("rename_account", {
-      providerId, uuid, alias: "", timezone: null,
+      providerId, uuid, alias: "", timezone: null, locale: null,
       proxyUrl: choice.proxyPoolId ? null : choice.proxyUrl ?? "",
       proxyPoolId: choice.proxyPoolId ?? "", proxyPoolNodeId: choice.proxyPoolNodeId ?? "",
       proxyViaRelay: Boolean(choice.proxyViaRelay),
@@ -3651,6 +3801,8 @@ function renderRoutePickerPopover(): void {
         }
         modal.proxyTestResult = null;
         modal.error = undefined;
+        // 先局部刷新同出口提示条，再按既有流程整体重绘（触发器标签 / 测速按钮状态依赖草稿）。
+        refreshModalSameExitWarnSlot();
         render();
       }
     });
@@ -3928,6 +4080,8 @@ function renderDesktopDetailDrawer(
     supportsDirectMode: accountSupportsDualStage(acc),
     isDirectMode: lightweight,
     hasDraft: Boolean(cueDirectDrafts[`${acc.providerId}:${acc.uuid}`]?.trim()),
+    // 同平台同出口冲突：无异常时也单独渲染「网络出口」隔离提示卡，「切换线路」复用 edit-account 委托打开编辑弹窗。
+    sameExitConflict: findSameExitConflictsForAccount(state, acc),
   });
   const drawerQuotaSummary = buildSidebarQuotaSummary(acc, presence, quotaState);
   const drawerAvatarUrl = resolveAccountAvatarUrl(acc);
@@ -4039,6 +4193,7 @@ function renderDesktopDetailDrawer(
               <div class="wx-drawer-kv"><span class="wx-drawer-kv-key">${ICON_GLOBE}<span>${tHtml("代理路由")}</span></span><strong title="${escapeHtml(drawerProxyText)}">${escapeHtml(drawerProxyText)}</strong></div>
               <div class="wx-drawer-kv"><span class="wx-drawer-kv-key">${ICON_PROXY_STATUS}<span>${tHtml("链路状态")}</span></span><strong class="${diagCls}" title="${escapeHtml(diagTitle)}">${escapeHtml(diagText)}</strong></div>
               <div class="wx-drawer-kv"><span class="wx-drawer-kv-key">${ICON_HISTORY}<span>${tHtml("伪装时区")}</span></span><strong title="${escapeHtml(acc.timezone || t("跟随系统"))}">${escapeHtml(acc.timezone || t("跟随系统"))}</strong></div>
+              <div class="wx-drawer-kv"><span class="wx-drawer-kv-key">${ICON_CHAT_BUBBLE}<span>${tHtml("区域语言")}</span></span><strong title="${escapeHtml(acc.locale ? acc.locale : t("跟随系统"))}">${escapeHtml(acc.locale ? acc.locale : t("跟随系统"))}</strong></div>
             </div>
             ${renderRouteVerification(state, acc)}
             <div class="wx-drawer-diag-ops">
@@ -5169,7 +5324,7 @@ async function toggleNotificationSoundAction(): Promise<void> {
     minimizeToTray: s.minimizeToTray,
     globalShortcut: s.globalShortcut,
     autoApprove: Boolean(s.autoApprove),
-    isolateSameProxyKeepAlive: Boolean(s.isolateSameProxyKeepAlive),
+    isolateSameProxyKeepAlive: s.isolateSameProxyKeepAlive ?? true,
     maxWarmDesktopViews: s.maxWarmDesktopViews ?? 10,
     idleReclaimMins: s.idleReclaimMins ?? 30,
     silentSyncIntervalMins: s.silentSyncIntervalMins ?? 15,
@@ -5777,6 +5932,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       {
         supportsLightweightChat: accountSupportsDualStage(modeTarget),
         lightweightChat: Boolean(modal.lightweightChat),
+        // 同平台同出口冲突：按当前草稿（手动代理 / 代理池节点）实时计算，有冲突时在代理配置下方渲染琥珀提示条。
+        sameExitConflict: findModalSameExitConflicts(state, modal),
       }
     );
   }
@@ -8480,6 +8637,17 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     maxRelayHops,
     selectedAutoChannels
   );
+  // 同平台多账号并发防撞提醒（输入台上方常驻容器，@ 变化时由 updateComposerHint 局部刷新）。
+  const groupConcurrencyWarnHtml = renderSamePlatformGroupWarning(
+    detectGroupComposerConcurrency(state, activeGroup, {
+      workflowMode,
+      draft: draftVal,
+      selectedTargets,
+      selectedAutoChannelIds: selectedAutoIds,
+      composerMembers,
+    }),
+    { variant: "composer" }
+  );
   const knowledgeCount =
     (activeGroup.sharedContext?.trim() ? 1 : 0) +
     (activeGroup.sharedSkills ?? []).filter((s) => s.enabled).length;
@@ -9044,6 +9212,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             </div>
           </div>
           ${harkWorkflowHintHtml}
+          <div id="group-concurrency-warn-slot">${groupConcurrencyWarnHtml}</div>
           ${
             groupTargetPopoverOpen
               ? `<div class="wx-target-popover">
@@ -9080,6 +9249,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           ` : ""}
         </div>
         ${harkWorkflowHintHtml}
+        <div id="group-concurrency-warn-slot">${groupConcurrencyWarnHtml}</div>
         <div class="group-target-chips grouped">
           <button class="group-target-chip ${selectedTargets.length === 0 && selectedAutoIds.length === 0 ? "active" : ""}" data-group-target="all" type="button">${tHtml("全体成员")}</button>
           ${targetCategories
@@ -9278,6 +9448,7 @@ const PRESERVED_INPUT_IDS = new Set([
   "modal-alias-input",
   "modal-proxy-input",
   "modal-timezone-input",
+  "modal-locale-input",
   "modal-shortcut-input",
   "modal-max-warm-input",
   "modal-idle-reclaim-input",
@@ -11908,6 +12079,27 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         activeRelayHops,
         validAutoLabels
       );
+      refreshGroupConcurrencyWarnSlot();
+    };
+
+    // 正文 @ 变化时同步局部刷新同平台并发提醒胶囊（点选成员 / 自动通道走整屏重绘，无需在此处理）。
+    const refreshGroupConcurrencyWarnSlot = () => {
+      const slot = document.querySelector<HTMLElement>("#group-concurrency-warn-slot");
+      if (!slot || !activeGroup) return;
+      const warn = detectGroupComposerConcurrency(state, activeGroup, {
+        workflowMode: activeWorkflowMode,
+        draft: groupInputEl.value,
+        selectedTargets: (groupTargets[activeGid] ?? []).filter((t) =>
+          activeGroup.members.some((m) => sameAccountKey(m, t))
+        ),
+        selectedAutoChannelIds: groupAutoChannels[activeGid] ?? [],
+        composerMembers,
+      });
+      patchWarnSlotHtml(
+        slot,
+        renderSamePlatformGroupWarning(warn, { variant: "composer" }),
+        concurrencyWarnSig(warn)
+      );
     };
 
     const hideMentionMenu = () => {
@@ -12163,7 +12355,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       minimizeToTray: state.settings.minimizeToTray,
       globalShortcut: state.settings.globalShortcut,
       autoApprove: Boolean(state.settings.autoApprove),
-      isolateSameProxyKeepAlive: Boolean(state.settings.isolateSameProxyKeepAlive),
+      isolateSameProxyKeepAlive: state.settings.isolateSameProxyKeepAlive ?? true,
       maxWarmDesktopViews: Math.max(2, Math.min(24, state.settings.maxWarmDesktopViews ?? 10)),
       idleReclaimMins: Math.max(0, Math.min(180, state.settings.idleReclaimMins ?? 30)),
       silentSyncIntervalMins: state.settings.silentSyncIntervalMins ?? 15,
@@ -13948,6 +14140,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           proxyPoolIdDraft: acc.proxyPoolId ?? "",
           proxyPoolNodeIdDraft: acc.proxyPoolNodeId ?? "",
           timezoneDraft: acc.timezone ?? "",
+          localeDraft: acc.locale ?? "",
           cookieDraft: "",
           lightweightChat: Boolean(acc.lightweightChat),
           keepReady: Boolean(acc.keepReady),
@@ -14071,7 +14264,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   const openAddModal = async () => {
-    await setModal({ kind: "add", providerId: provider.id, draft: "", proxyDraft: "", proxyViaRelayDraft: false, proxyPoolIdDraft: "", proxyPoolNodeIdDraft: "", timezoneDraft: "", cookieDraft: "" });
+    await setModal({ kind: "add", providerId: provider.id, draft: "", proxyDraft: "", proxyViaRelayDraft: false, proxyPoolIdDraft: "", proxyPoolNodeIdDraft: "", timezoneDraft: "", localeDraft: "", cookieDraft: "" });
   };
   document.querySelector("#add-account-btn")?.addEventListener("click", openAddModal);
   document.querySelector("#stage-add-btn")?.addEventListener("click", openAddModal);
@@ -15150,6 +15343,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           proxyPoolIdDraft: acc.proxyPoolId ?? "",
           proxyPoolNodeIdDraft: acc.proxyPoolNodeId ?? "",
           timezoneDraft: acc.timezone ?? "",
+          localeDraft: acc.locale ?? "",
           cookieDraft: "",
           lightweightChat: Boolean(acc.lightweightChat),
           keepReady: Boolean(acc.keepReady),
@@ -15856,6 +16050,36 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.error = undefined;
       render();
     });
+  });
+
+  // 「按时区匹配」：按当前伪装时区推荐 BCP-47 区域语言并回填输入框；时区为空或无法匹配时给 inline 引导提示。
+  document.querySelector("#modal-locale-match-tz-btn")?.addEventListener("click", () => {
+    if ((modal.kind !== "add" && modal.kind !== "rename") || modal.saving) return;
+    const localeInput = document.querySelector<HTMLInputElement>("#modal-locale-input");
+    const hintId = "modal-locale-match-hint";
+    const prevHint = document.querySelector<HTMLElement>(`#${hintId}`);
+    const suggested = suggestLocaleForTimezone(modal.timezoneDraft);
+    if (!suggested) {
+      const tz = modal.timezoneDraft.trim();
+      if (!prevHint && localeInput) {
+        const hint = document.createElement("div");
+        hint.id = hintId;
+        hint.className = "modal-hint alma-locale-match-hint";
+        hint.setAttribute("role", "status");
+        hint.textContent = tz
+          ? t("未识别时区 {0} 对应的区域语言，请改用常见 IANA 时区（如 America/Los_Angeles）", tz)
+          : t("请先填写时区（如 Asia/Tokyo 或 America/Los_Angeles），再按时区匹配区域语言");
+        localeInput.closest(".proxy-input-row")?.insertAdjacentElement("afterend", hint);
+      }
+      return;
+    }
+    modal.localeDraft = suggested;
+    if (localeInput) localeInput.value = suggested;
+    prevHint?.remove();
+    if (modal.error) {
+      modal.error = undefined;
+      document.querySelector("#modal-error-box")?.remove();
+    }
   });
 
   document.querySelector<HTMLInputElement>("#modal-proxy-via-relay-toggle")?.addEventListener("change", (ev) => {
@@ -16771,6 +16995,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (confirmBtn) {
         confirmBtn.disabled = modal.selectedMembers.length === 0;
       }
+      // 同平台多账号并发防撞提醒：随勾选局部刷新，不整屏重绘（保持滚动位置与焦点）。
+      const concurrencySlot = document.querySelector<HTMLElement>("#modal-group-concurrency-warn-slot");
+      if (concurrencySlot) {
+        const warn = detectGroupModalConcurrency(state, modal);
+        patchWarnSlotHtml(concurrencySlot, renderSamePlatformGroupWarning(warn, { variant: "modal" }), concurrencyWarnSig(warn));
+      }
       document.querySelector("#modal-error-box")?.remove();
     });
   });
@@ -17261,7 +17491,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document
     .querySelectorAll<HTMLInputElement>(
-      "#modal-alias-input, #modal-proxy-input, #modal-timezone-input, #modal-shortcut-input, #modal-group-name-input"
+      "#modal-alias-input, #modal-proxy-input, #modal-timezone-input, #modal-locale-input, #modal-shortcut-input, #modal-group-name-input"
     )
     .forEach((input) => {
       input.addEventListener("input", () => {
@@ -17270,8 +17500,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             modal.proxyDraft = input.value;
             modal.proxyTestResult = null;
             document.querySelector("#proxy-test-result")?.remove();
+            // 同出口风险预警随输入实时局部刷新（不整屏重绘，保持焦点与光标）。
+            refreshModalSameExitWarnSlot();
           } else if (input.id === "modal-timezone-input") {
             modal.timezoneDraft = input.value;
+            document.querySelector("#modal-locale-match-hint")?.remove();
+          } else if (input.id === "modal-locale-input") {
+            modal.localeDraft = input.value;
           } else {
             modal.draft = input.value;
           }
@@ -17337,6 +17572,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const proxyUrl =
         supportsProxy && !proxyPoolId ? currentModal.proxyDraft.trim() : undefined;
       const timezone = currentModal.timezoneDraft.trim();
+      // 区域语言：合法输入规范化大小写（en-us → en-US）；非法非空输入保留原串交由后端校验报错，
+      // 绝不静默弱缩成空串而清空账号已有的区域语言（与 timezone 一致，校验交给后端）。
+      const rawLocale = (currentModal.localeDraft ?? "").trim();
+      const locale = rawLocale ? (normalizeLocaleInput(rawLocale) || rawLocale) : "";
       currentModal.error = undefined;
       currentModal.saving = true;
       render();
@@ -17350,6 +17589,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             alias,
             proxyUrl: proxyUrl ?? "",
             timezone,
+            locale: locale || null,
             rawCookies: rawCookies || undefined,
             proxyPoolId: proxyPoolId || undefined,
             proxyPoolNodeId: proxyPoolNodeId || undefined,
@@ -17361,6 +17601,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             alias,
             proxyUrl: proxyUrl ?? "",
             timezone,
+            // 空串表示清空（后端语义与 timezone 一致）；null 表示不修改。
+            locale,
             proxyPoolId: supportsProxy ? proxyPoolId ?? "" : undefined,
             proxyPoolNodeId: supportsProxy ? proxyPoolNodeId ?? "" : undefined,
             proxyViaRelay,

@@ -30,6 +30,8 @@ export type AccountDraft = {
   proxyPoolNodeIdDraft: string;
   customProxyMode?: boolean;
   timezoneDraft: string;
+  /** 区域语言草稿（BCP-47，空串表示跟随系统）；Wave 1 为可选，保证 main.ts 未接线时 typecheck 零错。 */
+  localeDraft?: string;
   cookieDraft?: string;
   cookieImporting?: boolean;
   error?: string;

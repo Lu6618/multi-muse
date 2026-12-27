@@ -3,6 +3,8 @@ import { escapeHtml, t, tBackend, tHtml } from "../i18n";
 import type { AccountPresenceState } from "../state/uiTypes";
 import type { AccountRecord, ManagerSnapshot } from "../types";
 import { findAccountPageError, sidebarAccountName } from "../utils/accountHelpers";
+import { renderSameExitWarningBanner } from "../utils/isolationAudit";
+import type { SameExitConflictInfo } from "../utils/isolationAudit";
 import { resolveAccountPresence } from "../utils/quota";
 
 /**
@@ -10,7 +12,8 @@ import { resolveAccountPresence } from "../utils/quota";
  *
  * 承载 4 类可操作账号异常的分类与恢复入口、每日「继续上次」轻提示条、
  * WebView 42px 顶栏内嵌恢复胶囊、详情抽屉完整诊断卡、首用 3 步引导舞台与
- * 「回到工作」舞台，以及网页 / 原生连接模式的统一一句话说明。
+ * 「回到工作」舞台，以及网页 / 原生连接模式的统一一句话说明；另承载同出口共享风险的抽屉隔离提示
+ * （`renderDrawerIsolationNotice`，与 4 类异常恢复卡相互独立、互不干扰）。
  *
  * 几何红线（与 main.ts 的舞台结构对齐，调用方负责落点）：
  * - WebView 账号激活时 `.wx-stage-header` 固定 42px，其下方 `.wx-webview-mount-hole`
@@ -323,12 +326,33 @@ export interface DrawerRecoveryCardParams {
   isDirectMode: boolean;
   /** 是否已有本地未发送的直连文本草稿。 */
   hasDraft: boolean;
+  /** 同平台同出口冲突（`findSamePlatformExitConflicts`）；有冲突时在异常卡之外追加独立的隔离提示卡。 */
+  sameExitConflict?: SameExitConflictInfo | null;
+}
+
+/**
+ * 258px 详情抽屉内的「网络出口」隔离提示卡：同出口共享风险 + 一键「切换线路」
+ * （复用 `data-recovery-action="edit-account"` 委托）。无冲突返回空串。
+ * 与 4 类异常恢复卡完全独立：无异常时也可单独出现，有异常时作为补充并排呈现。
+ */
+export function renderDrawerIsolationNotice(
+  conflict: SameExitConflictInfo | null | undefined,
+  account: AccountRecord | null | undefined
+): string {
+  if (!conflict || !conflict.hasConflict || !account) return "";
+  return `
+      <div class="wx-drawer-card alma-drawer-isolation${conflict.isDirect ? " is-direct" : " is-proxy"}" data-exit-kind="${conflict.isDirect ? "direct" : "proxy"}">
+        <div class="wx-drawer-section-title">${tHtml("网络出口")}</div>
+        ${renderSameExitWarningBanner(conflict, { showSwitchAction: true, providerId: account.providerId, uuid: account.uuid })}
+      </div>
+    `;
 }
 
 /**
  * 258px 详情抽屉内的完整诊断卡：具体原因（含此前漏显的 `pageError`）+ 主 / 次恢复按钮，
- * 以及单号「网页 / 原生」模式切换区块与一句话说明。无异常且不支持双模式时返回空串。
- * 钩子：按钮统一 `data-recovery-action`（含 `switch-webview` / `switch-direct`）。
+ * 以及单号「网页 / 原生」模式切换区块与一句话说明；传入 `sameExitConflict` 时另附独立的出口隔离提示卡。
+ * 无异常、不支持双模式且无出口冲突时返回空串。
+ * 钩子：按钮统一 `data-recovery-action`（含 `switch-webview` / `switch-direct` / `edit-account`）。
  */
 export function renderDrawerRecoveryCard(params: DrawerRecoveryCardParams): string {
   const { account, supportsDirectMode, isDirectMode, hasDraft } = params;
@@ -350,6 +374,7 @@ export function renderDrawerRecoveryCard(params: DrawerRecoveryCardParams): stri
       </div>
     `
     : "";
+  const isolationHtml = renderDrawerIsolationNotice(params.sameExitConflict, account);
   const webModeBtn = isDirectMode
     ? `<button class="alma-mode-seg-btn" type="button" aria-pressed="false" ${recoveryAttrs("switch-webview", account)}>${tHtml("网页")}</button>`
     : `<button class="alma-mode-seg-btn active" type="button" aria-pressed="true" disabled>${tHtml("网页")}</button>`;
@@ -370,10 +395,11 @@ export function renderDrawerRecoveryCard(params: DrawerRecoveryCardParams): stri
       </div>
     `
     : "";
-  if (!issueHtml && !modeHtml) return "";
+  if (!issueHtml && !modeHtml && !isolationHtml) return "";
   return `
     <div class="alma-drawer-recovery-wrap">
       ${issueHtml}
+      ${isolationHtml}
       ${modeHtml}
     </div>
   `;

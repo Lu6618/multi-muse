@@ -17,6 +17,8 @@ import {
 } from "../utils/accountHelpers";
 import { renderMessageTextWithMentions } from "../utils/markdown";
 import { formatCookieExpiry } from "../utils/quota";
+import { LOCALE_PRESETS, renderSameExitWarningBanner } from "../utils/isolationAudit";
+import type { SameExitConflictInfo } from "../utils/isolationAudit";
 import { isDesktopOnlyRoute, renderRoutePickerTrigger } from "./routePicker";
 
 /**
@@ -27,6 +29,8 @@ export interface AddRenameModalOptions {
   supportsLightweightChat?: boolean;
   /** 当前是否启用原生协议直连；缺省回退到 `modal.lightweightChat`。 */
   lightweightChat?: boolean;
+  /** 同平台同出口冲突（由 `findSamePlatformExitConflicts` 计算）；有冲突时在代理配置下方渲染琥珀提示条。 */
+  sameExitConflict?: SameExitConflictInfo | null;
 }
 
 export function renderAddRenameModalHtml(
@@ -141,6 +145,7 @@ export function renderAddRenameModalHtml(
           `
               : ""
           }
+          <div id="modal-same-exit-warn-slot">${opts.sameExitConflict?.hasConflict ? renderSameExitWarningBanner(opts.sameExitConflict, { compact: true }) : ""}</div>
           <label class="modal-desc" for="modal-timezone-input">${tHtml("时区")}</label>
           <div class="preset-chips">
             ${TIMEZONE_PRESETS.map((p) => {
@@ -149,6 +154,13 @@ export function renderAddRenameModalHtml(
             }).join("")}
           </div>
           <input id="modal-timezone-input" class="modal-input" maxlength="64" placeholder="${tHtml("留空跟随系统，如 Asia/Tokyo")}" value="${escapeHtml(modal.timezoneDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
+          <label class="modal-desc" for="modal-locale-input">${tHtml("区域语言（Locale）")}</label>
+          <div class="proxy-input-row">
+            <input id="modal-locale-input" class="modal-input" list="modal-locale-presets" maxlength="35" placeholder="${tHtml("可选，如 en-US / ja-JP（留空跟随系统）")}" value="${escapeHtml(modal.localeDraft ?? "")}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
+            <button id="modal-locale-match-tz-btn" class="btn tiny" type="button" title="${tHtml("按当前时区自动匹配区域语言")}" ${saving ? "disabled" : ""}>${tHtml("按时区匹配")}</button>
+          </div>
+          <datalist id="modal-locale-presets">${LOCALE_PRESETS.map((p) => `<option value="${escapeHtml(p.code)}">${escapeHtml(p.label)}</option>`).join("")}</datalist>
+          <div class="modal-hint">${tHtml("匹配代理地区语言，Windows 走引擎级覆写、macOS 与直连同步对齐")}</div>
           ${
             !creating && !isMobilePlatform(platform)
               ? `

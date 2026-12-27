@@ -6,6 +6,7 @@ import {
   formatGroupPickerHint,
   isAccountGroupEligible,
   localizeProviderShortName,
+  parseCueRoleUuid,
   renderMemberAvatarNode,
   renderProviderLogo,
   resolveMemberMeta,
@@ -13,6 +14,8 @@ import {
   sidebarAccountName,
 } from "../utils/accountHelpers";
 import { formatCookieExpiry } from "../utils/quota";
+import { detectSamePlatformGroupConcurrency, renderSamePlatformGroupWarning } from "../utils/isolationAudit";
+import type { GroupConcurrencyMember } from "../utils/isolationAudit";
 import { GROUP_WORKFLOW_PRESETS } from "./groupWorkflowPresets";
 
 export function renderGroupModalHtml(
@@ -155,6 +158,19 @@ export function renderGroupModalHtml(
     .join("");
 
   const pickerContent = `${providerGroupsHtml}${externalGroupHtml}`;
+  // 同平台多账号并发防撞：按已勾选成员聚合（Cue 子角色按「账号 · 角色」命名），api / cli 成员在检测内被忽略。
+  const concurrencyMembers: GroupConcurrencyMember[] = gModal.selectedMembers.map((m) => {
+    const { baseUuid, roleUid } = parseCueRoleUuid(m.uuid);
+    const acc = state.accounts.find((a) => a.providerId === m.providerId && a.uuid === baseUuid);
+    if (acc && roleUid) {
+      const role = (acc.cueAgents ?? []).find((ag) => ag.agentUid === roleUid);
+      return { providerId: m.providerId, uuid: m.uuid, alias: role ? `${sidebarAccountName(acc)} · ${role.name}` : m.uuid };
+    }
+    return { providerId: m.providerId, uuid: m.uuid, alias: acc ? sidebarAccountName(acc) : m.uuid };
+  });
+  const concurrencyWarn = detectSamePlatformGroupConcurrency(concurrencyMembers, (pid) =>
+    localizeProviderShortName(state.providers.find((p) => p.id === pid))
+  );
   const hintText = formatGroupPickerHint(
     eligibleCount,
     ineligibleCount,
@@ -185,6 +201,7 @@ export function renderGroupModalHtml(
           <div class="group-member-picker">
             ${pickerContent || `<div class="group-picker-empty">${tHtml("当前没有可用成员，可登录网页或点击右上角添加 API / CLI")}</div>`}
           </div>
+          <div id="modal-group-concurrency-warn-slot">${renderSamePlatformGroupWarning(concurrencyWarn, { variant: "modal" })}</div>
           <div id="modal-group-hint" class="modal-hint">${escapeHtml(hintText)}</div>
           ${gModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(gModal.error))}</div>` : ""}
           <div class="modal-footer">

@@ -414,10 +414,21 @@ export function sanitizeProxyDisplay(raw: string | null | undefined): string {
   }
 }
 
+/**
+ * 文本级代理凭据脱敏：对文本中每个 `scheme://authority` 片段，以 authority 内**最后一个** `@` 为界，
+ * 丢弃其前的全部 userinfo（含 `'` / `"` / `@` / `:` 的密码不再残留碎片），保留 `scheme://***@host[:port]` 与后续路径 / 查询。
+ * 仅处理 URL 语法意义上的 authority（到首个 `/`、`?`、`#`、空白或尖括号为止；`'` 与 `"` 均可能出现在密码里，不作终止符，且只删最后一个 `@` 之前的内容，因此被引号包看的 URL 引号位置不变）；无凭据的 URL 原样保留。
+ */
 export function redactProxyCredentialsInText(raw: string | null | undefined): string {
   const txt = raw ?? "";
   if (!txt) return "";
-  return txt.replace(/\b([a-zA-Z0-9+.-]+:\/\/)[^\s/@"'<>]+@/g, "$1***@");
+  return txt.replace(
+    /\b([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\s<>?#]+)/g,
+    (_match, scheme: string, authority: string) => {
+      const at = authority.lastIndexOf("@");
+      return at >= 0 ? `${scheme}***${authority.slice(at)}` : `${scheme}${authority}`;
+    }
+  );
 }
 
 export function resolveAccountKeepReadyBadge(

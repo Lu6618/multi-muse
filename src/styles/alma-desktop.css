@@ -4236,9 +4236,229 @@ body.wx-col-resizing .desktop-shell.wx-desktop .alma-sidebar-resizer::after {
 }
 
 /* --------------------------------------------------------------------------
+   15b. 防封隔离提示（Wave 2F2）：同出口琥珀告警条 / 同平台并发提醒 / 紧凑辅助按钮
+   - 全部限定在桌面壳层（含其内弹窗与 258px 抽屉）；仅消费 --mm-* Token 与本节私有派生量。
+   - 文案色 --alma-isolation-ink：浅色 #92400e 在 4 套内置主题的 card-bg × 10%/9%/6% 琥珀淡底上最差 ≈ 5.9:1，
+     深色 #fbbf24 最差 ≈ 7.1:1，均 ≥ 4.5:1；图标色 --alma-isolation-icon 浅色 #b45309 ≥ 4.2:1、深色 #f59e0b ≥ 5.5:1。
+   - 不触碰 .wx-mobile、mobile-wx.css 共享原子类与 theme-host 的 5 条几何红线护栏层。
+   -------------------------------------------------------------------------- */
+.desktop-shell.wx-desktop {
+  --alma-isolation-ink: #92400e;
+  --alma-isolation-icon: #b45309;
+}
+
+:root[data-theme="dark"] .desktop-shell.wx-desktop {
+  --alma-isolation-ink: var(--alma-warn-text);
+  --alma-isolation-icon: var(--alma-warn);
+}
+
+/* 紧凑辅助按钮（如弹窗内「按时区匹配」）：与 34px 弹窗输入框同行对齐，不换行、不撑高 */
+.desktop-shell.wx-desktop .btn.tiny {
+  height: 26px;
+  min-height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.desktop-shell.wx-desktop .btn.tiny:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+/* 弹窗内「区域语言」输入行：输入框自适应、按钮不换行；inline 引导提示紧贴其下 */
+.desktop-shell.wx-desktop .inline-modal .proxy-input-row > #modal-locale-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.desktop-shell.wx-desktop .inline-modal .proxy-input-row > #modal-locale-match-tz-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.desktop-shell.wx-desktop .inline-modal .modal-hint.alma-locale-match-hint {
+  margin: 6px 0 0;
+  color: var(--alma-isolation-ink);
+}
+
+/* 空提示容器不占位（.modal-card 为纵向 gap 布局） */
+.desktop-shell.wx-desktop .inline-modal :is(#modal-same-exit-warn-slot, #modal-group-concurrency-warn-slot):empty,
+.desktop-shell.wx-desktop .alma-composer-pills > #group-concurrency-warn-slot:empty {
+  display: none;
+}
+
+/* 同平台同出口琥珀告警条：图标 / 文案 / 切换按钮三段式 */
+.desktop-shell.wx-desktop .alma-isolation-warn {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--alma-warn) 32%, transparent);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--alma-warn) 10%, var(--mm-card-bg));
+  color: var(--alma-isolation-ink);
+  font-size: 12px;
+  line-height: 1.45;
+  box-sizing: border-box;
+}
+
+.desktop-shell.wx-desktop .alma-isolation-warn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  height: 17px;
+  color: var(--alma-isolation-icon);
+}
+
+.desktop-shell.wx-desktop .alma-isolation-warn-icon > svg {
+  display: block;
+}
+
+.desktop-shell.wx-desktop .alma-isolation-warn-text {
+  flex: 1 1 160px;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.desktop-shell.wx-desktop .btn.alma-isolation-warn-action {
+  align-self: center;
+  color: var(--alma-isolation-ink);
+  border-color: color-mix(in srgb, var(--alma-warn) 40%, var(--mm-border));
+  background: color-mix(in srgb, var(--mm-card-bg) 70%, transparent);
+}
+
+.desktop-shell.wx-desktop .btn.alma-isolation-warn-action:hover:not(:disabled) {
+  background: var(--mm-list-hover);
+  border-color: var(--alma-warn);
+  color: var(--alma-isolation-ink);
+}
+
+/* 弹窗内紧凑态：单段文案 + 图标，弱化内边距 */
+.desktop-shell.wx-desktop .alma-isolation-warn.compact {
+  gap: 6px;
+  padding: 6px 9px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  border-radius: 8px;
+}
+
+.desktop-shell.wx-desktop .alma-isolation-warn.compact .alma-isolation-warn-icon {
+  height: 16px;
+}
+
+/* 258px 抽屉「网络出口」卡：琥珀淡底 + 细描边由卡片承担，内部告警条去底；切换按钮另起一行对齐文案列 */
+.desktop-shell.wx-desktop .wx-drawer-card.alma-drawer-isolation {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-color: color-mix(in srgb, var(--alma-warn) 34%, var(--mm-border));
+  background: color-mix(in srgb, var(--alma-warn) 6%, var(--mm-card-bg));
+}
+
+.desktop-shell.wx-desktop .alma-drawer-isolation .alma-isolation-warn {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  column-gap: 7px;
+  row-gap: 8px;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+
+.desktop-shell.wx-desktop .alma-drawer-isolation .alma-isolation-warn-icon {
+  grid-column: 1;
+  height: auto;
+  margin-top: 1px;
+}
+
+.desktop-shell.wx-desktop .alma-drawer-isolation .alma-isolation-warn-text {
+  grid-column: 2;
+}
+
+.desktop-shell.wx-desktop .alma-drawer-isolation .btn.alma-isolation-warn-action {
+  grid-column: 2;
+  justify-self: start;
+  align-self: auto;
+}
+
+/* 同平台多账号并发提醒（建群 / 编辑群聊弹窗内柔和提示条） */
+.desktop-shell.wx-desktop .alma-concurrency-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  color: var(--alma-isolation-ink);
+  font-size: 12px;
+  line-height: 1.45;
+  box-sizing: border-box;
+}
+
+.desktop-shell.wx-desktop .alma-concurrency-warn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  height: 17px;
+  color: var(--alma-isolation-icon);
+}
+
+.desktop-shell.wx-desktop .alma-concurrency-warn-icon > svg {
+  display: block;
+}
+
+.desktop-shell.wx-desktop .alma-concurrency-warn-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.desktop-shell.wx-desktop .alma-concurrency-warn.modal {
+  padding: 7px 10px;
+  border: 1px solid color-mix(in srgb, var(--alma-warn) 30%, transparent);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--alma-warn) 9%, var(--mm-card-bg));
+}
+
+/* 输入台上方：单行紧凑提示胶囊，固定 24px 高、不撑高也不挤乱工具条；过长文案省略号，完整账号名在 title */
+.desktop-shell.wx-desktop .alma-concurrency-warn.composer {
+  align-items: center;
+  flex-wrap: nowrap;
+  height: 24px;
+  min-height: 24px;
+  max-height: 24px;
+  padding: 0 9px;
+  border: 1px solid color-mix(in srgb, var(--alma-warn) 30%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--alma-warn) 9%, var(--mm-card-bg));
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.desktop-shell.wx-desktop .alma-concurrency-warn.composer .alma-concurrency-warn-icon {
+  height: auto;
+}
+
+.desktop-shell.wx-desktop .alma-concurrency-warn.composer .alma-concurrency-warn-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* --------------------------------------------------------------------------
    16. 焦点可见环（键盘可达性）
    -------------------------------------------------------------------------- */
-.desktop-shell.wx-desktop :is(.alma-icon-btn, .alma-hdr-btn, .alma-sb-mode, .alma-platform-select-btn, .alma-platform-opt, .alma-send-btn, .wx-composer-icon-btn, .alma-sb-section-action, .alma-more-item, .wx-plus-item, .alma-resume-btn, .alma-topbar-recovery-btn, .alma-topbar-recovery-link, .alma-drawer-recovery-primary, .alma-drawer-recovery-secondary, .alma-mode-seg-btn, .alma-onboarding-provider, .alma-onboarding-provider-extra-btn, .alma-return-resume-btn, .alma-return-quick-btn):focus-visible {
+.desktop-shell.wx-desktop :is(.alma-icon-btn, .alma-hdr-btn, .alma-sb-mode, .alma-platform-select-btn, .alma-platform-opt, .alma-send-btn, .wx-composer-icon-btn, .alma-sb-section-action, .alma-more-item, .wx-plus-item, .alma-resume-btn, .alma-topbar-recovery-btn, .alma-topbar-recovery-link, .alma-drawer-recovery-primary, .alma-drawer-recovery-secondary, .alma-mode-seg-btn, .alma-onboarding-provider, .alma-onboarding-provider-extra-btn, .alma-return-resume-btn, .alma-return-quick-btn, .btn.tiny, .alma-isolation-warn-action):focus-visible {
   outline: none;
   box-shadow: var(--alma-focus-ring);
 }

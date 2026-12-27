@@ -446,6 +446,8 @@ export interface AccountRecord {
   proxyPoolNodeId?: string | null;
   proxySessionNonce?: string | null;
   timezone: string | null;
+  /** 区域语言（BCP-47，如 `en-US` / `ja-JP`）；`null` / 缺省跟随系统。 */
+  locale?: string | null;
   avatarUrl: string | null;
   quotaText: string | null;
   quotaPercent: number | null;
