@@ -8,8 +8,8 @@ on:
       platforms:
         description: Platforms to build
         type: choice
-        options: [all, desktop, macos, windows, android, ios]
-        default: all
+        options: [desktop, all, macos, windows, android, ios]
+        default: desktop
         required: true
       android_variant:
         description: Android build type
@@ -32,27 +32,15 @@ permissions:
   contents: read
 
 jobs:
-  macos_arch:
-    name: macOS (${{ matrix.arch }})
+  macos:
+    name: macOS (Universal)
     if: >-
       github.ref_type == 'tag' ||
       inputs.platforms == 'all' ||
       inputs.platforms == 'desktop' ||
       inputs.platforms == 'macos'
     runs-on: macos-15
-    timeout-minutes: 50
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-            cache_key: macos-arm64
-            artifact: macos-arm64-app
-          - arch: x86_64
-            target: x86_64-apple-darwin
-            cache_key: macos-x86_64
-            artifact: macos-x86_64-app
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
@@ -63,66 +51,34 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ./src-tauri -> target
-          shared-key: ${{ matrix.cache_key }}
+          shared-key: macos-universal
           save-if: ${{ github.ref_type == 'branch' }}
       - run: npm ci
-      - name: Fetch and verify Mihomo sidecar binary
-        run: node scripts/fetch-mihomo.mjs --targets ${{ matrix.target }}
-      - name: Fetch Xray for XHTTP compatibility
-        run: node scripts/fetch-xray.mjs --targets ${{ matrix.target }}
-      - run: npm run tauri -- build --target ${{ matrix.target }} --bundles app --config src-tauri/tauri.desktop.conf.json --ci
-      - name: Tar single-arch macOS app bundle
+      - name: Fetch and verify Mihomo sidecar binaries (arm64 + x86_64)
         run: |
-          macos_dir="src-tauri/target/${{ matrix.target }}/release/bundle/macos"
-          app_path=$(find "$macos_dir" -maxdepth 1 -name '*.app' -type d | head -n 1)
-          if [ -z "$app_path" ]; then
-            echo "macOS .app bundle not found in $macos_dir" >&2
-            exit 1
-          fi
-          app_name=$(basename "$app_path")
-          COPYFILE_DISABLE=1 tar -cf "$RUNNER_TEMP/${{ matrix.artifact }}.tar" -C "$macos_dir" "$app_name"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.artifact }}
-          path: ${{ runner.temp }}/${{ matrix.artifact }}.tar
-          retention-days: 1
-          if-no-files-found: error
-
-  macos_universal:
-    name: macOS (Universal Pack)
-    needs: [macos_arch]
-    if: >-
-      github.ref_type == 'tag' ||
-      inputs.platforms == 'all' ||
-      inputs.platforms == 'desktop' ||
-      inputs.platforms == 'macos'
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps:
-      - uses: actions/download-artifact@v7
-        with:
-          name: macos-arm64-app
-          path: ${{ runner.temp }}/in-arm64
-      - uses: actions/download-artifact@v7
-        with:
-          name: macos-x86_64-app
-          path: ${{ runner.temp }}/in-x64
+          node scripts/fetch-mihomo.mjs --targets aarch64-apple-darwin
+          node scripts/fetch-mihomo.mjs --targets x86_64-apple-darwin
+      - name: Fetch Xray for XHTTP compatibility (arm64 + x86_64)
+        run: |
+          node scripts/fetch-xray.mjs --targets aarch64-apple-darwin
+          node scripts/fetch-xray.mjs --targets x86_64-apple-darwin
+      - name: Build macOS arm64 app bundle
+        run: npm run tauri -- build --target aarch64-apple-darwin --bundles app --config src-tauri/tauri.desktop.conf.json --ci
+      - name: Build macOS x86_64 app bundle
+        run: npm run tauri -- build --target x86_64-apple-darwin --bundles app --config src-tauri/tauri.desktop.conf.json --ci
       - name: Merge Universal binaries and pack DMG + update archive
         run: |
           set -euo pipefail
-          arm_dir="$RUNNER_TEMP/arm64"
-          x64_dir="$RUNNER_TEMP/x64"
+          arm_dir="src-tauri/target/aarch64-apple-darwin/release/bundle/macos"
+          x64_dir="src-tauri/target/x86_64-apple-darwin/release/bundle/macos"
           uni_root="$RUNNER_TEMP/universal"
           out_dir="$RUNNER_TEMP/out"
-          rm -rf "$arm_dir" "$x64_dir" "$uni_root" "$out_dir"
-          mkdir -p "$arm_dir" "$x64_dir" "$uni_root" "$out_dir"
-
-          tar -xf "$RUNNER_TEMP/in-arm64/macos-arm64-app.tar" -C "$arm_dir"
-          tar -xf "$RUNNER_TEMP/in-x64/macos-x86_64-app.tar" -C "$x64_dir"
+          rm -rf "$uni_root" "$out_dir"
+          mkdir -p "$uni_root" "$out_dir"
 
           arm_app=$(find "$arm_dir" -maxdepth 1 -name '*.app' -type d | head -n 1)
           x64_app=$(find "$x64_dir" -maxdepth 1 -name '*.app' -type d | head -n 1)
@@ -245,7 +201,6 @@ jobs:
   android:
     name: Android
     if: >-
-      github.ref_type == 'tag' ||
       inputs.platforms == 'all' ||
       inputs.platforms == 'android'
     runs-on: ubuntu-24.04
@@ -373,7 +328,6 @@ jobs:
   ios:
     name: iOS (Unsigned IPA)
     if: >-
-      github.ref_type == 'tag' ||
       inputs.platforms == 'all' ||
       inputs.platforms == 'ios'
     runs-on: ${{ inputs.ios_use_intel && 'macos-15-intel' || 'macos-15' }}
@@ -413,7 +367,7 @@ jobs:
 
   publish:
     name: Publish Release
-    needs: [macos_arch, macos_universal, windows, android, ios]
+    needs: [macos, windows, android, ios]
     if: >-
       always() && !cancelled() &&
       (
@@ -421,7 +375,7 @@ jobs:
         (
           github.event_name == 'workflow_dispatch' &&
           inputs.publish_release == true &&
-          (github.ref_type != 'tag' || inputs.platforms == 'all') &&
+          (github.ref_type != 'tag' || inputs.platforms == 'all' || inputs.platforms == 'desktop') &&
           (
             (inputs.platforms != 'all' && inputs.platforms != 'android') ||
             inputs.android_variant == 'release'
@@ -431,16 +385,16 @@ jobs:
       (
         (
           inputs.platforms == 'desktop' &&
-          needs.macos_universal.result == 'success' && needs.windows.result == 'success'
+          needs.macos.result == 'success' && needs.windows.result == 'success'
         ) ||
-        (inputs.platforms == 'macos' && needs.macos_universal.result == 'success') ||
+        (inputs.platforms == 'macos' && needs.macos.result == 'success') ||
         (inputs.platforms == 'windows' && needs.windows.result == 'success') ||
         (inputs.platforms == 'android' && needs.android.result == 'success') ||
         (inputs.platforms == 'ios' && needs.ios.result == 'success') ||
         (
           (github.ref_type == 'tag' || inputs.platforms == 'all') &&
           (
-            needs.macos_universal.result == 'success' ||
+            needs.macos.result == 'success' ||
             needs.windows.result == 'success' ||
             needs.android.result == 'success' ||
             needs.ios.result == 'success'
@@ -456,7 +410,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - uses: actions/download-artifact@v7
-        if: needs.macos_universal.result == 'success'
+        if: needs.macos.result == 'success'
         with:
           name: macos-universal-dmg
           path: ${{ runner.temp }}/artifacts/macos
@@ -478,11 +432,11 @@ jobs:
       - name: Prepare release assets and latest.json
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILT_MACOS: ${{ needs.macos_universal.result == 'success' && '1' || '0' }}
+          BUILT_MACOS: ${{ needs.macos.result == 'success' && '1' || '0' }}
           BUILT_WINDOWS: ${{ needs.windows.result == 'success' && '1' || '0' }}
           BUILT_ANDROID: ${{ needs.android.result == 'success' && '1' || '0' }}
           BUILT_IOS: ${{ needs.ios.result == 'success' && '1' || '0' }}
-          RESULT_MACOS: ${{ needs.macos_universal.result }}
+          RESULT_MACOS: ${{ needs.macos.result }}
           RESULT_WINDOWS: ${{ needs.windows.result }}
           RESULT_ANDROID: ${{ needs.android.result }}
           RESULT_IOS: ${{ needs.ios.result }}
