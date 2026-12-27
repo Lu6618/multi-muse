@@ -1363,7 +1363,7 @@ impl SessionManager {
       provider_id: ProviderId::cue(),
       uuid: uuid.clone(),
     };
-    let (proxy_url, bound_thread_url) = {
+    let (proxy_url, locale, bound_thread_url) = {
       let locked = self.inner.lock().await;
       let Some(acc) = locked
         .store
@@ -1382,24 +1382,30 @@ impl SessionManager {
       let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) else {
         return;
       };
+      let locale = acc.locale.clone();
       let thread = locked
         .store
         .cue_direct_chats
         .iter()
         .find(|c| c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id && c.account_uuid == uuid)
         .and_then(|c| c.thread_url.clone());
-      (proxy, thread)
+      (proxy, locale, thread)
     };
     let cookie_header = self.read_cue_cookie_header_for_key(app, &key).await.unwrap_or_default();
     if crate::protocol_cue::extract_cue_token(&cookie_header).is_none() {
       return;
     }
-    match crate::protocol_cue::fetch_session_messages(
-      proxy_url.as_ref(),
-      &cookie_header,
-      bound_thread_url.as_deref(),
+    // 账号显式设置 locale 时，历史消息补拉与实时连接使用同一套 Accept-Language / locale 头。
+    let fetch_outcome = crate::protocol_client::with_account_locale(
+      locale,
+      crate::protocol_cue::fetch_session_messages(
+        proxy_url.as_ref(),
+        &cookie_header,
+        bound_thread_url.as_deref(),
+      ),
     )
-    .await
+    .await;
+    match fetch_outcome
     {
       crate::protocol_client::ProtocolOutcome::Ok((_, thread_url, msgs, latest_id)) => {
         self
@@ -1450,7 +1456,7 @@ impl SessionManager {
           provider_id: ProviderId::cue(),
           uuid: uuid.clone(),
         };
-        let (proxy_url, timezone, bound_thread_url, last_remote_event_id) = {
+        let (proxy_url, timezone, locale, bound_thread_url, last_remote_event_id) = {
           let locked = mgr.inner.lock().await;
           let Some(acc) = locked
             .store
@@ -1484,6 +1490,7 @@ impl SessionManager {
                 .and_then(|p| p.timezone.clone())
             })
           });
+          let locale = acc.locale.clone();
           let chat = locked.store.cue_direct_chats.iter().find(|c| {
             c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
               && c.account_uuid == uuid
@@ -1491,6 +1498,7 @@ impl SessionManager {
           (
             proxy,
             tz,
+            locale,
             chat.and_then(|c| c.thread_url.clone()),
             chat.and_then(|c| c.last_remote_event_id.clone()),
           )
@@ -1538,14 +1546,18 @@ impl SessionManager {
           }
         });
 
-        let outcome = crate::protocol_cue::run_cue_session_listener(
-          proxy_url.as_ref(),
-          &cookie_header,
-          timezone.as_deref(),
-          fresh_thread.as_deref(),
-          fresh_last_id.as_deref(),
-          cancel_rx.clone(),
-          ev_tx,
+        // 账号显式设置 locale 时，Cue 实时监听的 WS 握手与 RPC 对齐 Accept-Language / locale。
+        let outcome = crate::protocol_client::with_account_locale(
+          locale,
+          crate::protocol_cue::run_cue_session_listener(
+            proxy_url.as_ref(),
+            &cookie_header,
+            timezone.as_deref(),
+            fresh_thread.as_deref(),
+            fresh_last_id.as_deref(),
+            cancel_rx.clone(),
+            ev_tx,
+          ),
         )
         .await;
         let _ = fwd_task.await;
@@ -1589,7 +1601,7 @@ impl SessionManager {
       provider_id: ProviderId::cue(),
       uuid: uuid.clone(),
     };
-    let proxy_url = {
+    let (proxy_url, locale) = {
       let locked = self.inner.lock().await;
       let acc = locked
         .store
@@ -1597,7 +1609,10 @@ impl SessionManager {
         .iter()
         .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         .ok_or_else(|| "未找到对应的 Cue 账号".to_string())?;
-      Self::resolve_account_effective_proxy(&locked.store, acc)?
+      (
+        Self::resolve_account_effective_proxy(&locked.store, acc)?,
+        acc.locale.clone(),
+      )
     };
     let cookie_header = self.read_cue_cookie_header_for_key(app, &key).await.unwrap_or_default();
     if cookie_header.trim().is_empty()
@@ -1607,7 +1622,13 @@ impl SessionManager {
       return Ok(self.get_snapshot().await);
     }
 
-    match crate::protocol_cue::check_session(proxy_url.as_ref(), &cookie_header).await {
+    // 账号显式设置 locale 时，状态刷新 / 角色列表与实时连接使用同一套 Accept-Language / locale 头。
+    let status_outcome = crate::protocol_client::with_account_locale(
+      locale.clone(),
+      crate::protocol_cue::check_session(proxy_url.as_ref(), &cookie_header),
+    )
+    .await;
+    match status_outcome {
       crate::protocol_client::ProtocolOutcome::Ok(identity) => {
         let resolved_id = identity.email.or(identity.name);
         let _ = self
@@ -1628,7 +1649,11 @@ impl SessionManager {
         #[cfg(not(target_os = "macos"))]
         let _ = &key;
         if let crate::protocol_client::ProtocolOutcome::Ok(remote_agents) =
-          crate::protocol_cue::list_cue_agents(proxy_url.as_ref(), &cookie_header).await
+          crate::protocol_client::with_account_locale(
+            locale,
+            crate::protocol_cue::list_cue_agents(proxy_url.as_ref(), &cookie_header),
+          )
+          .await
         {
           self.apply_remote_cue_agents(app, &uuid, remote_agents).await;
         }
@@ -1767,7 +1792,7 @@ impl SessionManager {
       provider_id: ProviderId::cue(),
       uuid: uuid.clone(),
     };
-    let proxy_url = {
+    let (proxy_url, locale) = {
       let locked = self.inner.lock().await;
       let acc = locked
         .store
@@ -1775,10 +1800,19 @@ impl SessionManager {
         .iter()
         .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         .ok_or_else(|| "未找到对应的 Cue 账号".to_string())?;
-      Self::resolve_account_effective_proxy(&locked.store, acc)?
+      (
+        Self::resolve_account_effective_proxy(&locked.store, acc)?,
+        acc.locale.clone(),
+      )
     };
     let cookie_header = self.read_cue_cookie_header_for_key(app, &key).await.unwrap_or_default();
-    match crate::protocol_cue::list_cue_agents(proxy_url.as_ref(), &cookie_header).await {
+    // 账号显式设置 locale 时，角色列表补齐与实时连接使用同一套 Accept-Language / locale 头。
+    let agents_outcome = crate::protocol_client::with_account_locale(
+      locale,
+      crate::protocol_cue::list_cue_agents(proxy_url.as_ref(), &cookie_header),
+    )
+    .await;
+    match agents_outcome {
       crate::protocol_client::ProtocolOutcome::Ok(remote) => {
         self.apply_remote_cue_agents(app, &uuid, remote).await;
         let snap = {
@@ -2301,7 +2335,7 @@ impl SessionManager {
     let spec = resolve_provider(&key.provider_id)
       .ok_or_else(|| "未找到对应的服务配置".to_string())?;
 
-    let (proxy_url, timezone, profile_dir, account) = {
+    let (proxy_url, timezone, locale, profile_dir, account) = {
       let locked = self.inner.lock().await;
       let acc = locked
         .store
@@ -2312,12 +2346,14 @@ impl SessionManager {
         .clone();
       let proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)?;
       let profile_dir = locked.app_data_dir.join("profiles").join(&uuid);
-      (proxy_url, acc.timezone.clone(), profile_dir, acc)
+      (proxy_url, acc.timezone.clone(), acc.locale.clone(), profile_dir, acc)
     };
 
     #[cfg(desktop)]
     {
-      let _ = account;
+      let _ = &account;
+      #[cfg(windows)]
+      let _ = &locale;
       let label = format!("xiaodou-sso-{uuid}");
       if let Some(existing) = app.get_webview_window(&label) {
         let _ = existing.unminimize();
@@ -2360,8 +2396,17 @@ impl SessionManager {
           )
         });
 
+        // 时区 / 语言 / WebRTC 脚本注入到全部 frame（含 iframe），避免子帧检测到不一致的指纹。
         if let Some(ref tz) = timezone {
-          builder = builder.initialization_script(platform::build_timezone_override_init_js(tz));
+          builder = builder.initialization_script_for_all_frames(platform::build_timezone_override_init_js(tz));
+        }
+        if let Some(ref loc) = locale {
+          builder = builder.initialization_script_for_all_frames(platform::build_locale_override_init_js(loc));
+        }
+        #[cfg(not(windows))]
+        if proxy_url.is_some() {
+          builder = builder
+            .initialization_script_for_all_frames(platform::build_webrtc_leak_guard_init_js());
         }
 
         #[cfg(target_os = "macos")]
@@ -2369,7 +2414,7 @@ impl SessionManager {
           let _ = &profile_dir;
           builder = builder
             .data_store_identifier(*parsed_uuid.as_bytes())
-            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
+            .user_agent(platform::macos_safari_user_agent());
         }
 
         #[cfg(not(target_os = "macos"))]
@@ -2522,10 +2567,6 @@ impl SessionManager {
           committed: false,
         });
       }
-      let timezone_init_script = Self::build_mobile_session_init_script(
-        timezone.as_deref(),
-        self.auto_approve.load(Ordering::SeqCst),
-      );
       let resolved_mobile_proxy = match platform::resolve_mobile_proxy_for_webview(proxy_url.as_ref()) {
         Ok(proxy) => proxy,
         Err(err) => {
@@ -2540,6 +2581,12 @@ impl SessionManager {
           return Err(format!("小豆登录代理不可用: {err}"));
         }
       };
+      let timezone_init_script = Self::build_mobile_session_init_script(
+        locale.as_deref(),
+        timezone.as_deref(),
+        resolved_mobile_proxy.is_some(),
+        self.auto_approve.load(Ordering::SeqCst),
+      );
       let payload = crate::platform::mobile::OpenMobileAccountPayload {
         provider_id: account.provider_id.as_str().to_string(),
         provider_name: spec.info.short_name,
@@ -2598,7 +2645,7 @@ impl SessionManager {
 
     #[cfg(not(any(desktop, mobile)))]
     {
-      let _ = (app, parsed_uuid, sso_url, spec, proxy_url, timezone, profile_dir, account);
+      let _ = (app, parsed_uuid, sso_url, spec, proxy_url, timezone, locale, profile_dir, account);
       Err("当前平台不支持打开小豆认证窗口".to_string())
     }
   }

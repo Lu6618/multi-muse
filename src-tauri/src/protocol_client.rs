@@ -8,6 +8,44 @@ pub const CHROME_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) App
 
 static PROTOCOL_CLIENT_CACHE: OnceLock<Mutex<HashMap<(String, u64), reqwest::Client>>> = OnceLock::new();
 
+tokio::task_local! {
+  /// 当前协议调用所属账号的语言标签；仅账号显式设置了 locale 时为 `Some`。
+  static PROTOCOL_ACCOUNT_LOCALE: Option<String>;
+}
+
+/// 在指定账号语言的上下文内执行协议调用。`locale` 为 `None` 时所有协议请求头
+/// 保持原样（零回归）；作用域随当前异步任务生效，不会泄漏到其他账号的请求。
+pub async fn with_account_locale<F: std::future::Future>(locale: Option<String>, fut: F) -> F::Output {
+  PROTOCOL_ACCOUNT_LOCALE.scope(locale, fut).await
+}
+
+/// 当前任务上下文里的账号语言标签（未设置为 `None`）。
+pub fn current_account_locale() -> Option<String> {
+  PROTOCOL_ACCOUNT_LOCALE
+    .try_with(|locale| locale.clone())
+    .ok()
+    .flatten()
+}
+
+/// 账号显式设置 locale 时返回 `Accept-Language` 头值，否则 `None`。
+pub fn account_accept_language() -> Option<String> {
+  current_account_locale().map(|l| crate::platform::format_accept_language(&l))
+}
+
+/// 账号主语言段（`ja-JP` -> `ja`）；未设置时为 `None`。
+pub fn account_primary_language() -> Option<String> {
+  current_account_locale().map(|l| l.split('-').next().unwrap_or(&l).to_string())
+}
+
+/// 仅在账号显式设置 locale 时向请求头注入 `Accept-Language`。
+pub fn apply_account_accept_language(headers: &mut reqwest::header::HeaderMap) {
+  if let Some(value) = account_accept_language() {
+    if let Ok(v) = reqwest::header::HeaderValue::from_str(&value) {
+      headers.insert(reqwest::header::ACCEPT_LANGUAGE, v);
+    }
+  }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectUploadAttachment {
@@ -593,4 +631,42 @@ mod tests {
     assert!(is_safe_public_url("https://example.com/api", true));
   }
 
+  #[tokio::test]
+  async fn account_locale_scope_sets_accept_language_only_when_configured() {
+    // 未设置 locale：所有协议请求头保持原样（零回归）。
+    assert_eq!(current_account_locale(), None);
+    assert_eq!(account_accept_language(), None);
+    assert_eq!(account_primary_language(), None);
+    let mut headers = reqwest::header::HeaderMap::new();
+    apply_account_accept_language(&mut headers);
+    assert!(headers.get(reqwest::header::ACCEPT_LANGUAGE).is_none());
+
+    with_account_locale(Some("ja-JP".to_string()), async {
+      assert_eq!(current_account_locale().as_deref(), Some("ja-JP"));
+      assert_eq!(account_accept_language().as_deref(), Some("ja-JP,ja;q=0.9,en;q=0.7"));
+      assert_eq!(account_primary_language().as_deref(), Some("ja"));
+      let mut headers = reqwest::header::HeaderMap::new();
+      apply_account_accept_language(&mut headers);
+      assert_eq!(
+        headers
+          .get(reqwest::header::ACCEPT_LANGUAGE)
+          .and_then(|v| v.to_str().ok()),
+        Some("ja-JP,ja;q=0.9,en;q=0.7")
+      );
+      // 嵌套的 None 作用域只在自身范围内屏蔽，不影响外层。
+      with_account_locale(None, async {
+        assert_eq!(current_account_locale(), None);
+        assert_eq!(account_accept_language(), None);
+      })
+      .await;
+      assert_eq!(current_account_locale().as_deref(), Some("ja-JP"));
+    })
+    .await;
+    // 作用域结束后恢复为未设置。
+    assert_eq!(current_account_locale(), None);
+    with_account_locale(None, async {
+      assert_eq!(account_accept_language(), None);
+    })
+    .await;
+  }
 }

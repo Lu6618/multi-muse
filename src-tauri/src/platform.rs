@@ -344,6 +344,481 @@ pub fn build_timezone_override_init_js(timezone: &str) -> String {
   )
 }
 
+/// 仅在账号带代理时注入的 WebRTC 防泄漏脚本：强制 `iceTransportPolicy = "relay"`，
+/// 清掉非 TURN 的 iceServers，并过滤 `icecandidate` / `localDescription` 里的
+/// host / srflx / prflx 候选，避免页面借 WebRTC 绕过代理探测内网与真实公网 IP。
+/// 幂等、fail-safe：任何一步出错都不阻塞页面运行。
+#[cfg_attr(all(not(desktop), not(mobile)), allow(dead_code))]
+pub fn build_webrtc_leak_guard_init_js() -> &'static str {
+  r#"(() => {
+  if (window.__maamWebrtcGuardInstalled) return;
+  window.__maamWebrtcGuardInstalled = true;
+  if (window.RTCPeerConnection === undefined && window.webkitRTCPeerConnection === undefined) return;
+
+  const isRelayCandidate = (cand) => {
+    try {
+      // null / undefined 候选表示收集结束（end-of-candidates），必须放行。
+      if (cand === null || cand === undefined) return true;
+      if (typeof cand !== 'object') return false;
+      const s = typeof cand.candidate === 'string' ? cand.candidate : '';
+      if (!s) return true;
+      return /\styp\s+relay(?:\s|$)/.test(s);
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const filterSdp = (sdp) => {
+    try {
+      if (typeof sdp !== 'string' || sdp.length === 0) return sdp;
+      return sdp
+        .split('\r\n')
+        .filter((line) => {
+          if (line.length < 2 || line[0] !== 'a' || line[1] !== '=') return true;
+          if (!line.startsWith('a=candidate:')) return true;
+          return /\styp\s+relay(?:\s|$)/.test(line);
+        })
+        .join('\r\n');
+    } catch (_) {
+      return sdp;
+    }
+  };
+
+  const cleanIceServers = (servers) => {
+    const out = [];
+    const list = Array.isArray(servers) ? servers : [];
+    for (const srv of list) {
+      let urls = [];
+      let extra = null;
+      if (typeof srv === 'string') {
+        urls = [srv];
+      } else if (srv && typeof srv === 'object') {
+        const raw = srv.urls !== undefined ? srv.urls : srv.url;
+        urls = Array.isArray(raw) ? raw.slice() : (typeof raw === 'string' ? [raw] : []);
+        extra = {};
+        for (const k in srv) {
+          if (Object.prototype.hasOwnProperty.call(srv, k) && k !== 'urls' && k !== 'url') extra[k] = srv[k];
+        }
+      }
+      const kept = urls.filter((u) => /^turns?:/i.test(String(u).trim()));
+      if (kept.length === 0) continue;
+      out.push(extra ? Object.assign({}, extra, { urls: kept }) : { urls: kept });
+    }
+    return out;
+  };
+
+  const wrapCandidateListener = (listener) => {
+    if (typeof listener === 'function') {
+      return function (ev) {
+        if (ev && !isRelayCandidate(ev.candidate)) return;
+        return listener.call(ev && ev.currentTarget ? ev.currentTarget : this, ev);
+      };
+    }
+    if (listener && typeof listener.handleEvent === 'function') {
+      return function (ev) {
+        if (ev && !isRelayCandidate(ev.candidate)) return;
+        return listener.handleEvent(ev);
+      };
+    }
+    return null;
+  };
+
+  const wrapPeerConnection = (Native) => {
+    if (typeof Native !== 'function') return;
+    const proto = Native.prototype;
+    if (!proto || proto.__maamWebrtcGuarded) return;
+    try {
+      Object.defineProperty(proto, '__maamWebrtcGuarded', { value: true, enumerable: false, configurable: true });
+    } catch (_) {}
+
+    // 1. addEventListener / removeEventListener('icecandidate')：包装映射按每个
+    //    RTCPeerConnection 实例隔离（WeakMap<pc, Map<listener, Map<capture, wrapped>>>），
+    //    两个连接共用同一回调时，解绑其中一个不会影响另一个。
+    try {
+      const nativeAdd = proto.addEventListener;
+      const nativeRemove = proto.removeEventListener;
+      const instanceWrappers = new WeakMap();
+      const captureKey = (options) => (options === true) ? true : Boolean(options && options.capture);
+      if (typeof nativeAdd === 'function') {
+        proto.addEventListener = function (type, listener, options) {
+          if (type === 'icecandidate' && listener !== null && listener !== undefined
+            && (typeof listener === 'function' || typeof listener === 'object')) {
+            try {
+              const key = captureKey(options);
+              let byListener = instanceWrappers.get(this);
+              let byCapture = byListener && byListener.get(listener);
+              let wrapped = byCapture && byCapture.get(key);
+              if (!wrapped) {
+                wrapped = wrapCandidateListener(listener);
+                if (wrapped) {
+                  if (!byListener) { byListener = new Map(); instanceWrappers.set(this, byListener); }
+                  if (!byCapture) { byCapture = new Map(); byListener.set(listener, byCapture); }
+                  byCapture.set(key, wrapped);
+                }
+              }
+              // 同一实例上重复注册同一 listener 时复用同一个包装函数，保持浏览器原生的去重语义。
+              if (wrapped) return nativeAdd.call(this, type, wrapped, options);
+            } catch (_) {}
+          }
+          return nativeAdd.call(this, type, listener, options);
+        };
+      }
+      if (typeof nativeRemove === 'function') {
+        proto.removeEventListener = function (type, listener, options) {
+          if (type === 'icecandidate' && listener !== null && listener !== undefined) {
+            try {
+              const key = captureKey(options);
+              const byListener = instanceWrappers.get(this);
+              const byCapture = byListener && byListener.get(listener);
+              const wrapped = byCapture && byCapture.get(key);
+              if (wrapped) {
+                byCapture.delete(key);
+                return nativeRemove.call(this, type, wrapped, options);
+              }
+            } catch (_) {}
+          }
+          return nativeRemove.call(this, type, listener, options);
+        };
+      }
+    } catch (_) {}
+
+    // 2. onicecandidate 属性回调
+    try {
+      const desc = Object.getOwnPropertyDescriptor(proto, 'onicecandidate');
+      if (desc && desc.configurable && typeof desc.set === 'function') {
+        const handlerMap = new WeakMap();
+        Object.defineProperty(proto, 'onicecandidate', {
+          configurable: true,
+          enumerable: desc.enumerable,
+          get() {
+            const cur = desc.get.call(this);
+            return (cur && handlerMap.get(cur)) || cur;
+          },
+          set(handler) {
+            const wrapped = wrapCandidateListener(handler);
+            if (!wrapped) return desc.set.call(this, handler);
+            handlerMap.set(wrapped, handler);
+            return desc.set.call(this, wrapped);
+          }
+        });
+      }
+    } catch (_) {}
+
+    // 3. localDescription / currentLocalDescription / pendingLocalDescription
+    for (const prop of ['localDescription', 'currentLocalDescription', 'pendingLocalDescription']) {
+      try {
+        const desc = Object.getOwnPropertyDescriptor(proto, prop);
+        if (!desc || !desc.configurable || typeof desc.get !== 'function') continue;
+        Object.defineProperty(proto, prop, {
+          configurable: true,
+          enumerable: desc.enumerable,
+          get() {
+            const nativeDesc = desc.get.call(this);
+            if (!nativeDesc || typeof nativeDesc.sdp !== 'string') return nativeDesc;
+            const sdp = filterSdp(nativeDesc.sdp);
+            if (sdp === nativeDesc.sdp) return nativeDesc;
+            try {
+              const DescCtor = window.RTCSessionDescription;
+              if (typeof DescCtor === 'function') return new DescCtor({ type: nativeDesc.type, sdp });
+            } catch (_) {}
+            return { type: nativeDesc.type, sdp, toJSON: () => ({ type: nativeDesc.type, sdp }) };
+          }
+        });
+      } catch (_) {}
+    }
+  };
+
+  try { wrapPeerConnection(window.RTCPeerConnection); } catch (_) {}
+  try { wrapPeerConnection(window.webkitRTCPeerConnection); } catch (_) {}
+
+  const install = (Native, name) => {
+    if (typeof Native !== 'function' || Native.__maamWebrtcGuardWrapper) return Native;
+    const Guarded = function RTCPeerConnection(config, constraints) {
+      let cfg = (config && typeof config === 'object') ? Object.assign({}, config) : {};
+      try { cfg.iceTransportPolicy = 'relay'; } catch (_) {}
+      try { cfg.iceServers = cleanIceServers(cfg.iceServers); } catch (_) {}
+      return new Native(cfg, constraints);
+    };
+    try {
+      Guarded.prototype = Native.prototype;
+      Object.setPrototypeOf(Guarded, Native);
+      Object.defineProperty(Guarded, 'name', { value: name, configurable: true });
+      Object.defineProperty(Guarded, '__maamWebrtcGuardWrapper', { value: true, enumerable: false, configurable: true });
+    } catch (_) {}
+    return Guarded;
+  };
+
+  try {
+    if (typeof window.RTCPeerConnection === 'function') {
+      window.RTCPeerConnection = install(window.RTCPeerConnection, 'RTCPeerConnection');
+    }
+  } catch (_) {}
+  try {
+    if (typeof window.webkitRTCPeerConnection === 'function') {
+      window.webkitRTCPeerConnection = install(window.webkitRTCPeerConnection, 'webkitRTCPeerConnection');
+    }
+  } catch (_) {}
+})();"#
+}
+
+/// 解析账号语言标签（严格 BCP-47）：`language [- script] [- region] *("-" variant)`，
+/// 仅 ASCII 字母数字与 `-`，总长 2–35；返回规范大小写形式。
+/// - language：2–3 个字母（小写输出）
+/// - script：可选，4 个字母（首字母大写输出），必须在 region 之前
+/// - region：可选，2 个字母（大写输出）或 3 个数字
+/// - variant：可选，5–8 个字母数字，或数字开头的 4 个字符（小写输出）
+/// 单字符子标签（如 `en-a`）、`x-` 私有用途、`u-` 扩展等一律拒绝，避免 Intl 构造器抛 RangeError。
+pub fn parse_account_locale(raw: &str) -> Result<Option<String>, String> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() {
+    return Ok(None);
+  }
+  canonicalize_bcp47_locale(trimmed).map(Some).ok_or_else(|| {
+    "语言标签格式无效，请使用 BCP-47 格式（例如 en-US、zh-CN、ja-JP、zh-Hant-TW）".to_string()
+  })
+}
+
+/// 严格按 BCP-47 规范化语言标签；任何不符合 `language[-script][-region]*variant` 的子标签返回 `None`。
+#[allow(dead_code)]
+pub(crate) fn canonicalize_bcp47_locale(raw: &str) -> Option<String> {
+  if !(2..=35).contains(&raw.len())
+    || !raw
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+  {
+    return None;
+  }
+  let mut rest = raw.split('-');
+  let language = rest.next()?;
+  if !(2..=3).contains(&language.len()) || !language.bytes().all(|b| b.is_ascii_alphabetic()) {
+    return None;
+  }
+  let mut out = vec![language.to_ascii_lowercase()];
+  let mut rest = rest.peekable();
+
+  // 可选 script：4 个字母，最多 1 个。
+  if let Some(part) = rest.peek().copied() {
+    if part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
+      out.push(format!(
+        "{}{}",
+        part[..1].to_ascii_uppercase(),
+        part[1..].to_ascii_lowercase()
+      ));
+      rest.next();
+    }
+  }
+
+  // 可选 region：2 个字母或 3 个数字，最多 1 个。
+  if let Some(part) = rest.peek().copied() {
+    let is_region = (part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()))
+      || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()));
+    if is_region {
+      out.push(part.to_ascii_uppercase());
+      rest.next();
+    }
+  }
+
+  // 可选 variant：5–8 个字母数字，或数字开头的 4 个字符；可多个。
+  for part in rest {
+    let bytes = part.as_bytes();
+    let is_variant = if (5..=8).contains(&part.len()) {
+      bytes.iter().all(|b| b.is_ascii_alphanumeric())
+    } else if part.len() == 4 {
+      bytes[0].is_ascii_digit() && bytes.iter().all(|b| b.is_ascii_alphanumeric())
+    } else {
+      false
+    };
+    if !is_variant {
+      return None;
+    }
+    out.push(part.to_ascii_lowercase());
+  }
+  Some(out.join("-"))
+}
+
+/// 按账号语言生成 `Accept-Language`：`en-US` -> `en-US,en;q=0.9`，
+/// `ja-JP` -> `ja-JP,ja;q=0.9,en;q=0.7`，`zh-CN` -> `zh-CN,zh;q=0.9,en;q=0.7`。
+pub fn format_accept_language(locale: &str) -> String {
+  let loc = locale.trim();
+  if loc.is_empty() {
+    return "en-US,en;q=0.9".to_string();
+  }
+  let base = loc.split('-').next().unwrap_or(loc).to_ascii_lowercase();
+  let mut parts = vec![loc.to_string()];
+  if base == "en" {
+    if !loc.eq_ignore_ascii_case("en") {
+      parts.push("en;q=0.9".to_string());
+    }
+  } else {
+    if !loc.eq_ignore_ascii_case(&base) {
+      parts.push(format!("{base};q=0.9"));
+    }
+    parts.push("en;q=0.7".to_string());
+  }
+  parts.join(",")
+}
+
+/// 按账号语言覆写 `navigator.language` / `navigator.languages`，并让不带首参
+/// locale 的 `Intl.*` / `toLocale*` 调用回退到账号语言；与
+/// `build_timezone_override_init_js` 可任意顺序叠加，页面显式传入的 locale 不会被覆盖。
+/// 开头先用原生 Intl 校验标签，非法标签直接放弃覆写，绝不在页面里引发 RangeError。
+#[cfg_attr(all(not(desktop), not(mobile)), allow(dead_code))]
+pub fn build_locale_override_init_js(locale: &str) -> String {
+  let locale_json = serde_json::to_string(locale).unwrap_or_else(|_| "\"en-US\"".to_string());
+  format!(
+    r#"(() => {{
+  const LOCALE = {locale_json};
+  if (!LOCALE || window.__maamLocaleOverride === LOCALE) return;
+  const NativeIntl = window.Intl;
+  const NativeDTF = NativeIntl && NativeIntl.DateTimeFormat;
+  if (typeof NativeDTF !== 'function') return;
+  // 非法标签会让 Intl 构造器抛 RangeError：校验失败则整体不启用，绝不影响页面运行。
+  try {{
+    new NativeDTF(LOCALE);
+  }} catch (_) {{
+    return;
+  }}
+  const base = LOCALE.split('-')[0];
+  const languages = Object.freeze([LOCALE, base].filter((v, i, a) => a.indexOf(v) === i));
+
+  try {{
+    Object.defineProperty(navigator, 'language', {{ configurable: true, enumerable: true, get: () => LOCALE }});
+  }} catch (_) {{}}
+  try {{
+    Object.defineProperty(navigator, 'languages', {{ configurable: true, enumerable: true, get: () => languages }});
+  }} catch (_) {{}}
+
+  // Intl 构造器：仅在调用方未显式传入 locales（undefined）时回退到 LOCALE。
+  const withDefaultLocale = (Native) => {{
+    if (typeof Native !== 'function' || Native.__maamLocaleOverride) return Native;
+    const Wrapped = function (locales) {{
+      const args = Array.prototype.slice.call(arguments);
+      if (args.length === 0 || args[0] === undefined) args[0] = LOCALE;
+      if (new.target) return new Native(...args);
+      return Native(...args);
+    }};
+    try {{
+      Wrapped.prototype = Native.prototype;
+      Object.setPrototypeOf(Wrapped, Native);
+      Object.defineProperty(Wrapped, 'name', {{ value: Native.name, configurable: true }});
+      Object.defineProperty(Wrapped, '__maamLocaleOverride', {{ value: true, enumerable: false, configurable: true }});
+    }} catch (_) {{}}
+    return Wrapped;
+  }};
+  const markWrapped = (wrapped) => {{
+    Object.defineProperty(wrapped, '__maamLocaleOverride', {{ value: true, enumerable: false, configurable: true }});
+  }};
+
+  try {{
+    if (NativeIntl) {{
+      for (const name of ['DateTimeFormat', 'NumberFormat', 'Collator', 'PluralRules', 'RelativeTimeFormat', 'ListFormat', 'DisplayNames', 'Segmenter']) {{
+        try {{
+          if (typeof NativeIntl[name] === 'function') NativeIntl[name] = withDefaultLocale(NativeIntl[name]);
+        }} catch (_) {{}}
+      }}
+    }}
+  }} catch (_) {{}}
+
+  // Date.prototype.toLocale*(locales, options) / Number.prototype.toLocaleString(locales, options)：
+  // 首参 locales 为 undefined 时回退到 LOCALE。
+  for (const [obj, name] of [
+    [Date.prototype, 'toLocaleString'],
+    [Date.prototype, 'toLocaleDateString'],
+    [Date.prototype, 'toLocaleTimeString'],
+    [Number.prototype, 'toLocaleString']
+  ]) {{
+    try {{
+      const native = obj[name];
+      if (typeof native === 'function' && !native.__maamLocaleOverride) {{
+        const wrapped = function (locales) {{
+          const args = Array.prototype.slice.call(arguments, 1);
+          return native.call(this, locales === undefined ? LOCALE : locales, ...args);
+        }};
+        markWrapped(wrapped);
+        obj[name] = wrapped;
+      }}
+    }} catch (_) {{}}
+  }}
+
+  // String.prototype.localeCompare(compareString, locales, options)：第 1 参是被比较字符串，
+  // 绝不能篡改；仅当第 2 参 locales 为 undefined 时补入 LOCALE。
+  try {{
+    const nativeLocaleCompare = String.prototype.localeCompare;
+    if (typeof nativeLocaleCompare === 'function' && !nativeLocaleCompare.__maamLocaleOverride) {{
+      const wrappedLocaleCompare = function (compareString, locales) {{
+        const args = Array.prototype.slice.call(arguments, 2);
+        return nativeLocaleCompare.call(this, compareString, locales === undefined ? LOCALE : locales, ...args);
+      }};
+      markWrapped(wrappedLocaleCompare);
+      String.prototype.localeCompare = wrappedLocaleCompare;
+    }}
+  }} catch (_) {{}}
+
+  window.__maamLocaleOverride = LOCALE;
+}})();"#
+  )
+}
+
+/// 按主版本号把 macOS 系统版本映射到现代 Safari 版本号。
+#[allow(dead_code)]
+pub fn macos_safari_version_for_major(major: u32) -> &'static str {
+  match major {
+    26.. => "26.0",
+    15 => "18.3",
+    14 => "17.6",
+    13 => "16.6",
+    _ => "18.3",
+  }
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_product_version() -> Option<String> {
+  let text = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").ok()?;
+  parse_macos_product_version(&text)
+}
+
+/// 从 SystemVersion.plist 文本中提取 `<key>ProductVersion</key>` 后（忽略空白）紧随的
+/// `<string>...</string>` 值；若紧随的不是 `<string>`（键布局变化或值标签不匹配）则返回 `None`，
+/// 防止误读下一个键的字符串。
+#[allow(dead_code)]
+fn parse_macos_product_version(plist: &str) -> Option<String> {
+  const KEY: &str = "<key>ProductVersion</key>";
+  let after_key = plist[plist.find(KEY)? + KEY.len()..].trim_start();
+  let value = after_key.strip_prefix("<string>")?;
+  let end = value.find("</string>")?;
+  let version = value[..end].trim();
+  if version.is_empty() {
+    return None;
+  }
+  Some(version.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_major_version() -> Option<u32> {
+  let version = read_macos_product_version()?;
+  version
+    .split('.')
+    .next()
+    .and_then(|major| major.trim().parse::<u32>().ok())
+}
+
+/// 当前 macOS 对应的桌面 Safari UA；读取一次 SystemVersion.plist 后缓存，零子进程开销。
+/// 非 macOS 平台固定返回 macOS 15 / Safari 18.3 的 UA。
+pub fn macos_safari_user_agent() -> &'static str {
+  static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+  CACHE.get_or_init(|| {
+    #[cfg(target_os = "macos")]
+    let version = detect_macos_major_version()
+      .map(macos_safari_version_for_major)
+      .unwrap_or("18.3");
+    #[cfg(not(target_os = "macos"))]
+    let version = "18.3";
+    format!(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{version} Safari/605.1.15"
+    )
+  })
+}
+
 pub fn parse_account_proxy(raw: &str) -> Result<Option<url::Url>, String> {
   let raw = raw.trim();
   if raw.is_empty() {
@@ -601,9 +1076,13 @@ pub const WINDOWS_WEBVIEW2_PERF_ARGS: &str =
    --disable-renderer-backgrounding";
 
 #[allow(dead_code)]
+pub const WINDOWS_WEBRTC_LEAK_GUARD_ARG: &str = "--force-webrtc-ip-handling-policy=disable_non_proxied_udp";
+
+/// 仅供带代理的 WebView2 使用：性能参数 + WebRTC 防泄漏（禁用非代理 UDP）+ 代理服务器。
+#[allow(dead_code)]
 pub fn windows_proxy_browser_args(proxy: &url::Url) -> String {
   format!(
-    "{WINDOWS_WEBVIEW2_PERF_ARGS} --proxy-server={}",
+    "{WINDOWS_WEBVIEW2_PERF_ARGS} {WINDOWS_WEBRTC_LEAK_GUARD_ARG} --proxy-server={}",
     format_account_proxy(proxy)
   )
 }
@@ -1623,31 +2102,99 @@ pub async fn verify_and_configure_windows_webview(
   webview: &tauri::Webview,
   expected_dir: &Path,
   timezone: Option<&str>,
+  locale: Option<&str>,
 ) -> Result<(), String> {
+  use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+
+  type TxSlot = std::sync::Arc<
+    std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>,
+  >;
+
+  fn send_outcome(slot: &TxSlot, outcome: Result<(), String>) {
+    if let Some(sender) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+      let _ = sender.send(outcome);
+    }
+  }
+
+  // 链路第 2 步（可选）：Emulation.setLocaleOverride。旧版 WebView2 运行时不支持时
+  // 仅记录日志，不阻断页面打开。
+  fn apply_locale_override(core: ICoreWebView2, tx_slot: TxSlot, params_json: Option<String>) {
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use windows::core::{HSTRING, PCWSTR};
+
+    let Some(params_json) = params_json else {
+      send_outcome(&tx_slot, Ok(()));
+      return;
+    };
+    let method_w = HSTRING::from("Emulation.setLocaleOverride");
+    let params_w = HSTRING::from(params_json);
+    let tx_cb = std::sync::Arc::clone(&tx_slot);
+    let handler =
+      CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |err_code, _res_json| {
+        if err_code.is_err() {
+          crate::applog!("[webview] Emulation.setLocaleOverride 不可用（{err_code:?}），已忽略语言覆写");
+        }
+        send_outcome(&tx_cb, Ok(()));
+        Ok(())
+      }));
+    let method_ptr = PCWSTR(method_w.as_ptr());
+    let params_ptr = PCWSTR(params_w.as_ptr());
+    // CallDevToolsProtocolMethod 为 `unsafe fn`，仅在此处显式包裹。
+    if let Err(e) = unsafe { core.CallDevToolsProtocolMethod(method_ptr, params_ptr, &handler) } {
+      crate::applog!("[webview] 调用 WebView2 语言接口失败（{e}），已忽略语言覆写");
+      send_outcome(&tx_slot, Ok(()));
+    }
+  }
+
+  // 链路第 1 步（可选）：Emulation.setTimezoneOverride，完成后再进入第 2 步。
+  fn apply_timezone_override(
+    core: ICoreWebView2,
+    tx_slot: TxSlot,
+    params_json: String,
+    locale_params_json: Option<String>,
+  ) {
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use windows::core::{HSTRING, PCWSTR};
+
+    let method_w = HSTRING::from("Emulation.setTimezoneOverride");
+    let params_w = HSTRING::from(params_json);
+    let core_next = core.clone();
+    let tx_cb = std::sync::Arc::clone(&tx_slot);
+    let handler =
+      CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |err_code, _res_json| {
+        if err_code.is_ok() {
+          apply_locale_override(core_next, tx_cb, locale_params_json);
+        } else {
+          send_outcome(&tx_cb, Err(format!("设置 WebView2 时区失败: {err_code:?}")));
+        }
+        Ok(())
+      }));
+    let method_ptr = PCWSTR(method_w.as_ptr());
+    let params_ptr = PCWSTR(params_w.as_ptr());
+    // CallDevToolsProtocolMethod 为 `unsafe fn`，仅在此处显式包裹。
+    if let Err(e) = unsafe { core.CallDevToolsProtocolMethod(method_ptr, params_ptr, &handler) } {
+      send_outcome(&tx_slot, Err(format!("调用 WebView2 时区接口失败: {e}")));
+    }
+  }
+
   let expected_owned = expected_dir.to_path_buf();
   let tz_params_json = timezone
     .map(str::trim)
     .filter(|s| !s.is_empty())
     .map(|tz| serde_json::json!({ "timezoneId": tz }).to_string());
+  let locale_params_json = locale
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(|loc| serde_json::json!({ "locale": loc }).to_string());
   let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
-  let tx_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+  let tx_slot: TxSlot = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
 
   webview
     .with_webview(move |platform_wv| unsafe {
-      use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
       use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2Controller4, ICoreWebView2Environment7, ICoreWebView2_2,
       };
-      use windows::core::{Interface, HSTRING, PCWSTR};
-
-      let send_outcome = |slot: &std::sync::Arc<
-        std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>,
-      >,
-                          outcome: Result<(), String>| {
-        if let Some(sender) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-          let _ = sender.send(outcome);
-        }
-      };
+      use windows::core::Interface;
 
       let controller = platform_wv.controller();
       if let Ok(controller4) = controller.cast::<ICoreWebView2Controller4>() {
@@ -1696,31 +2243,12 @@ pub async fn verify_and_configure_windows_webview(
         return;
       }
 
-      let Some(params_json) = tz_params_json else {
-        send_outcome(&tx_slot, Ok(()));
-        return;
-      };
-
-      let method_w = HSTRING::from("Emulation.setTimezoneOverride");
-      let params_w = HSTRING::from(params_json);
-      let tx_cb = std::sync::Arc::clone(&tx_slot);
-      let handler =
-        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |err_code, _res_json| {
-          let outcome = if err_code.is_ok() {
-            Ok(())
-          } else {
-            Err(format!("设置 WebView2 时区失败: {err_code:?}"))
-          };
-          if let Some(sender) = tx_cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = sender.send(outcome);
-          }
-          Ok(())
-        }));
-
-      let method_ptr = PCWSTR(method_w.as_ptr());
-      let params_ptr = PCWSTR(params_w.as_ptr());
-      if let Err(e) = core.CallDevToolsProtocolMethod(method_ptr, params_ptr, &handler) {
-        send_outcome(&tx_slot, Err(format!("调用 WebView2 时区接口失败: {e}")));
+      match (tz_params_json, locale_params_json) {
+        (Some(tz_params), locale_params) => {
+          apply_timezone_override(core, tx_slot, tz_params, locale_params)
+        }
+        (None, Some(loc_params)) => apply_locale_override(core, tx_slot, Some(loc_params)),
+        (None, None) => send_outcome(&tx_slot, Ok(())),
       }
     })
     .map_err(|e| format!("访问 Windows WebView2 失败: {e}"))?;
@@ -3993,7 +4521,7 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
   let used_proxy = proxy_opt.is_some();
 
   let mut builder = new_reqwest_client_builder()
-    .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
+    .user_agent(macos_safari_user_agent())
     .connect_timeout(std::time::Duration::from_secs(4))
     .timeout(std::time::Duration::from_secs(6))
     .pool_max_idle_per_host(1)
@@ -4269,7 +4797,7 @@ pub async fn test_proxy_node_latency(raw_proxy: &str) -> Result<ProxyTestResult,
   let used_proxy = proxy_opt.is_some();
 
   let mut builder = new_reqwest_client_builder()
-    .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
+    .user_agent(macos_safari_user_agent())
     .connect_timeout(std::time::Duration::from_secs(3))
     .timeout(std::time::Duration::from_secs(5))
     .pool_max_idle_per_host(1)
@@ -4899,5 +5427,430 @@ mod tests {
     let socks_args = windows_proxy_browser_args(&socks_url);
     assert!(socks_args.contains(WINDOWS_WEBVIEW2_PERF_ARGS));
     assert!(socks_args.contains("--proxy-server=socks5://127.0.0.1:1080"));
+    // 仅带代理的 WebView2 启用 WebRTC 防泄漏，且不改动性能参数常量。
+    assert!(socks_args.contains(WINDOWS_WEBRTC_LEAK_GUARD_ARG));
+    assert!(!WINDOWS_WEBVIEW2_PERF_ARGS.contains("force-webrtc"));
+  }
+
+  fn run_node_probe(init_script: &str, probe: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("node")
+      .args(["-e", probe])
+      .env("TZ", "UTC")
+      .stdin(Stdio::piped())
+      .stderr(Stdio::piped())
+      .stdout(Stdio::piped())
+      .spawn()
+      .unwrap();
+    child
+      .stdin
+      .take()
+      .unwrap()
+      .write_all(init_script.as_bytes())
+      .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+      output.status.success(),
+      "node probe failed:\n{}\n{}",
+      String::from_utf8_lossy(&output.stderr),
+      String::from_utf8_lossy(&output.stdout)
+    );
+  }
+
+  #[test]
+  fn parse_account_locale_rules() {
+    assert_eq!(parse_account_locale("   "), Ok(None));
+    assert_eq!(parse_account_locale(""), Ok(None));
+    // 合法：language / language-REGION / language-Script-REGION / 变体 / 数字 region。
+    for (raw, canonical) in [
+      (" en-us ", "en-US"),
+      ("zh-cn", "zh-CN"),
+      ("ja-JP", "ja-JP"),
+      ("ZH-hant-tw", "zh-Hant-TW"),
+      ("yue", "yue"),
+      ("de", "de"),
+      ("pt-BR", "pt-BR"),
+      ("en-419", "en-419"),
+      ("de-CH-1996", "de-CH-1996"),
+      ("en-GB-oxendict", "en-GB-oxendict"),
+      ("de-1996", "de-1996"),
+      ("en-Latn-US-1996-oxendict", "en-Latn-US-1996-oxendict"),
+      ("sr-Latn-RS", "sr-Latn-RS"),
+    ] {
+      assert_eq!(parse_account_locale(raw), Ok(Some(canonical.to_string())), "raw={raw:?}");
+    }
+    // 非法：单字符子标签、重复/乱序 script-region、singleton 扩展、非法字符等。
+    for bad in [
+      "e",
+      "en US",
+      "en_US",
+      "1234",
+      "e-n",
+      "en-",
+      "-en",
+      "en--US",
+      "abcdefghij-en",
+      "en-US'; drop table--",
+      "zh-CN;alert(1)",
+      "en-a",
+      "en-US-a",
+      "en-US-ab",
+      "en-Latn-US-ab",
+      "en-a-b",
+      "zh-CN-Hant",
+      "en-Latn-Latn-US",
+      "en-US-US",
+      "en-US-x-private",
+      "en-US-u-ca-gregory",
+      "en-US-123456789",
+      "en-US-abcdefghi",
+      "en-US-abcdefghi-abcdefghi-abcdefghi-abcdefghi-abcdefghi-abcdefghi",
+    ] {
+      assert!(parse_account_locale(bad).is_err(), "expected invalid: {bad:?}");
+      assert_eq!(canonicalize_bcp47_locale(bad), None, "expected invalid: {bad:?}");
+    }
+  }
+
+  #[test]
+  fn accepted_locale_tags_are_valid_in_v8_and_rejected_singletons_throw() {
+    // 交叉验证：Rust 侧接受的每个标签都必须能被 V8 的 Intl 接受（绝不引发 RangeError），
+    // 而被拒绝的 "en-a" 在 V8 中确实会抛 RangeError。
+    let accepted = [
+      "en-US",
+      "zh-CN",
+      "ja-JP",
+      "zh-Hant-TW",
+      "yue",
+      "de",
+      "pt-BR",
+      "en-419",
+      "de-CH-1996",
+      "en-GB-oxendict",
+      "de-1996",
+      "en-Latn-US-1996-oxendict",
+      "sr-Latn-RS",
+    ];
+    let probe = format!(
+      r#"
+      const assert = require('node:assert/strict');
+      const accepted = {};
+      for (const tag of accepted) {{
+        assert.doesNotThrow(() => new Intl.DateTimeFormat(tag).format(0), tag);
+        assert.doesNotThrow(() => new Intl.NumberFormat(tag).format(1), tag);
+        assert.doesNotThrow(() => new Intl.Collator(tag).compare('a', 'b'), tag);
+      }}
+      assert.throws(() => new Intl.DateTimeFormat('en-a'), RangeError);
+      assert.throws(() => new Intl.NumberFormat('en-US-a'), RangeError);
+    "#,
+      serde_json::to_string(&accepted).unwrap()
+    );
+    run_node_probe("", &probe);
+  }
+
+  #[test]
+  fn format_accept_language_rules() {
+    assert_eq!(format_accept_language("en-US"), "en-US,en;q=0.9");
+    assert_eq!(format_accept_language("ja-JP"), "ja-JP,ja;q=0.9,en;q=0.7");
+    assert_eq!(format_accept_language("zh-CN"), "zh-CN,zh;q=0.9,en;q=0.7");
+    assert_eq!(format_accept_language("en"), "en");
+    assert_eq!(format_accept_language("ja"), "ja,en;q=0.7");
+    assert_eq!(format_accept_language("  "), "en-US,en;q=0.9");
+  }
+
+  #[test]
+  fn macos_safari_version_mapping_and_user_agent() {
+    assert_eq!(macos_safari_version_for_major(26), "26.0");
+    assert_eq!(macos_safari_version_for_major(27), "26.0");
+    assert_eq!(macos_safari_version_for_major(15), "18.3");
+    assert_eq!(macos_safari_version_for_major(14), "17.6");
+    assert_eq!(macos_safari_version_for_major(13), "16.6");
+    assert_eq!(macos_safari_version_for_major(12), "18.3");
+    let ua = macos_safari_user_agent();
+    assert!(ua.starts_with(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/"
+    ));
+    assert!(ua.ends_with(" Safari/605.1.15"));
+    assert!(!ua.contains("Version/18.0 "));
+    assert_eq!(
+      parse_macos_product_version(
+        "<?xml version=\"1.0\"?><plist><dict><key>ProductBuildVersion</key><string>24G65</string>\n<key>ProductVersion</key>\n  <string>15.1.1</string>\n<key>ProductName</key><string>Mac OS X</string></dict></plist>"
+      )
+      .as_deref(),
+      Some("15.1.1")
+    );
+    assert_eq!(parse_macos_product_version("<plist><dict></dict></plist>"), None);
+    // 仅当 <key>ProductVersion</key> 后（忽略空白）紧随 <string> 时才提取，防止误读下一个键。
+    assert_eq!(
+      parse_macos_product_version(
+        "<key>ProductVersion</key>\n\t  <string>26.0</string>\n<key>ProductBuildVersion</key><string>25A354</string>"
+      )
+      .as_deref(),
+      Some("26.0")
+    );
+    assert_eq!(
+      parse_macos_product_version(
+        "<key>ProductVersion</key><key>ProductBuildVersion</key><string>25A354</string>"
+      ),
+      None
+    );
+    assert_eq!(parse_macos_product_version("<key>ProductVersion</key><integer>26</integer>"), None);
+    assert_eq!(parse_macos_product_version("<key>ProductVersion</key>  <string>   </string>"), None);
+    assert_eq!(parse_macos_product_version("<key>ProductVersionExtra</key><string>26.0</string>"), None);
+    #[cfg(target_os = "macos")]
+    if let Some(product_version) = read_macos_product_version() {
+      let major = product_version.split('.').next().and_then(|m| m.parse::<u32>().ok()).unwrap_or(0);
+      assert!(
+        ua.contains(&format!("Version/{} ", macos_safari_version_for_major(major))),
+        "UA {ua} should match macOS {product_version}"
+      );
+    }
+  }
+
+  #[test]
+  fn webrtc_leak_guard_forces_relay_and_filters_non_relay_candidates() {
+    let probe = r#"
+      const assert = require('node:assert/strict');
+      globalThis.window = globalThis;
+      class Candidate { constructor(c) { this.candidate = c; } }
+      class NativeRTC {
+        constructor(config) {
+          this.config = config || {};
+          this._handlers = new Map();
+        }
+        // 与浏览器一致：同一函数引用重复注册会被去重。
+        addEventListener(type, fn, opts) {
+          if (!this._handlers.has(type)) this._handlers.set(type, []);
+          const list = this._handlers.get(type);
+          if (!list.includes(fn)) list.push(fn);
+        }
+        removeEventListener(type, fn) {
+          const list = this._handlers.get(type) || [];
+          const i = list.indexOf(fn);
+          if (i >= 0) list.splice(i, 1);
+        }
+        dispatch(type, ev) {
+          ev.currentTarget = this;
+          for (const fn of [...(this._handlers.get(type) || [])]) fn.call(this, ev);
+          // 浏览器调用的是通过 setter 实际注册的处理函数，而非 getter 返回值。
+          if (type === 'icecandidate' && typeof this._onicecandidate === 'function') this._onicecandidate.call(this, ev);
+        }
+        get onicecandidate() { return this._onicecandidate || null; }
+        set onicecandidate(fn) { this._onicecandidate = fn; }
+        get localDescription() {
+          return { type: 'offer', sdp: 'v=0\r\na=candidate:1 1 udp 1 192.168.1.2 1234 typ host\r\na=candidate:2 1 udp 1 203.0.113.9 1234 typ srflx raddr 10.0.0.1 rport 1234\r\na=candidate:3 1 udp 1 203.0.113.9 4321 typ relay raddr 10.0.0.1 rport 1234\r\na=end-of-candidates\r\n' };
+        }
+        static generateCertificate() { return 'cert'; }
+      }
+      window.RTCPeerConnection = NativeRTC;
+      window.webkitRTCPeerConnection = NativeRTC;
+      const init = require('node:fs').readFileSync(0, 'utf8');
+      eval(init);
+      eval(init); // 幂等
+      assert.equal(window.__maamWebrtcGuardInstalled, true);
+      const Guarded = window.RTCPeerConnection;
+      assert.notEqual(Guarded, NativeRTC);
+      assert.equal(Object.getPrototypeOf(Guarded), NativeRTC);
+      assert.equal(Guarded.prototype, NativeRTC.prototype);
+      assert.equal(Guarded.name, 'RTCPeerConnection');
+      assert.equal(Guarded.generateCertificate(), 'cert');
+      const WebkitGuarded = window.webkitRTCPeerConnection;
+      assert.notEqual(WebkitGuarded, NativeRTC);
+      assert.notEqual(WebkitGuarded, Guarded);
+      assert.equal(new WebkitGuarded({}).config.iceTransportPolicy, 'relay');
+
+      const pc = new Guarded({
+        iceServers: [
+          { urls: ['stun:stun.l.google.com:19302'] },
+          { urls: ['turn:turn.example.com:3478?transport=udp', 'stun:stun.example.com:3478'], username: 'u', credential: 'p' },
+          'stun:plain.example.com:3478',
+          { urls: 'turns:turns.example.com:5349', username: 's' }
+        ],
+        iceTransportPolicy: 'all'
+      });
+      assert.equal(pc.config.iceTransportPolicy, 'relay');
+      assert.equal(pc.config.iceServers.length, 2);
+      assert.deepEqual(pc.config.iceServers[0], { username: 'u', credential: 'p', urls: ['turn:turn.example.com:3478?transport=udp'] });
+      assert.deepEqual(pc.config.iceServers[1], { username: 's', urls: ['turns:turns.example.com:5349'] });
+      assert.ok(pc instanceof NativeRTC);
+      const noConfig = new Guarded();
+      assert.equal(noConfig.config.iceTransportPolicy, 'relay');
+      assert.deepEqual(noConfig.config.iceServers, []);
+
+      const host = new Candidate('candidate:1 1 udp 1 192.168.1.2 1234 typ host');
+      const srflx = new Candidate('candidate:2 1 udp 1 203.0.113.9 1234 typ srflx raddr 10.0.0.1 rport 1234');
+      const prflx = new Candidate('candidate:3 1 udp 1 203.0.113.9 1234 typ prflx raddr 10.0.0.1 rport 1234');
+      const relay = new Candidate('candidate:4 1 udp 1 203.0.113.9 4321 typ relay raddr 10.0.0.1 rport 1234');
+      const end = new Candidate('');
+
+      const seen = [];
+      const listener = (ev) => seen.push(ev.candidate ? ev.candidate.candidate : null);
+      pc.addEventListener('icecandidate', listener);
+      pc.addEventListener('icecandidate', listener); // 重复注册不得重复触发
+      const viaHandler = [];
+      const handlerObj = { handleEvent(ev) { viaHandler.push(ev.candidate ? ev.candidate.candidate : null); } };
+      pc.addEventListener('icecandidate', handlerObj);
+      const viaProp = [];
+      const propHandler = (ev) => { viaProp.push(ev.candidate ? ev.candidate.candidate : null); };
+      pc.onicecandidate = propHandler;
+      assert.equal(pc.onicecandidate, propHandler);
+      for (const c of [host, srflx, prflx, relay, end, null]) {
+        pc.dispatch('icecandidate', { candidate: c });
+      }
+      assert.deepEqual(seen, [relay.candidate, end.candidate, null]);
+      assert.deepEqual(viaHandler, [relay.candidate, end.candidate, null]);
+      assert.deepEqual(viaProp, [relay.candidate, end.candidate, null]);
+      pc.removeEventListener('icecandidate', listener);
+      pc.removeEventListener('icecandidate', handlerObj);
+      pc.onicecandidate = null;
+      pc.dispatch('icecandidate', { candidate: relay });
+      assert.equal(seen.length, 3);
+      assert.equal(viaHandler.length, 3);
+      assert.equal(viaProp.length, 3);
+
+      // 按实例隔离：两个连接共用同一回调，解绑其中一个不影响另一个。
+      const pcA = new Guarded({});
+      const pcB = new Guarded({});
+      const seenA = [];
+      const seenB = [];
+      const shared = (ev) => { (ev.currentTarget === pcA ? seenA : seenB).push(ev.candidate.candidate); };
+      pcA.addEventListener('icecandidate', shared);
+      pcB.addEventListener('icecandidate', shared);
+      pcA.dispatch('icecandidate', { candidate: relay });
+      pcB.dispatch('icecandidate', { candidate: host });
+      pcB.dispatch('icecandidate', { candidate: relay });
+      assert.equal(seenA.length, 1);
+      assert.equal(seenB.length, 1, 'host candidate must be filtered on pcB');
+      pcA.removeEventListener('icecandidate', shared);
+      pcA.dispatch('icecandidate', { candidate: relay });
+      pcB.dispatch('icecandidate', { candidate: relay });
+      assert.equal(seenA.length, 1, 'pcA must stay unbound');
+      assert.equal(seenB.length, 2, 'pcB must keep receiving after pcA unbinds the shared callback');
+      pcB.removeEventListener('icecandidate', shared);
+      pcB.dispatch('icecandidate', { candidate: relay });
+      assert.equal(seenB.length, 2, 'pcB must be unbound now');
+
+      const desc = pc.localDescription;
+      assert.equal(desc.type, 'offer');
+      assert.ok(!desc.sdp.includes('typ host'));
+      assert.ok(!desc.sdp.includes('typ srflx'));
+      assert.ok(desc.sdp.includes('typ relay'));
+      assert.ok(desc.sdp.includes('a=end-of-candidates'));
+      assert.ok(desc.sdp.startsWith('v=0\r\n'));
+
+      // fail-safe：非函数的 RTCPeerConnection 不得让脚本抛错。
+      delete window.__maamWebrtcGuardInstalled;
+      window.RTCPeerConnection = { not: 'a constructor' };
+      window.webkitRTCPeerConnection = undefined;
+      eval(init);
+      assert.equal(window.__maamWebrtcGuardInstalled, true);
+    "#;
+    run_node_probe(build_webrtc_leak_guard_init_js(), probe);
+    assert!(build_webrtc_leak_guard_init_js().contains("window.__maamWebrtcGuardInstalled"));
+    assert!(build_webrtc_leak_guard_init_js().contains("iceTransportPolicy = 'relay'"));
+  }
+
+  #[test]
+  fn locale_override_applies_to_navigator_and_intl_defaults() {
+    let probe = r#"
+      const assert = require('node:assert/strict');
+      globalThis.window = globalThis;
+      const init = require('node:fs').readFileSync(0, 'utf8');
+      eval(init);
+      eval(init); // 幂等
+      assert.equal(window.__maamLocaleOverride, 'ja-JP');
+      assert.equal(navigator.language, 'ja-JP');
+      assert.ok(Object.isFrozen(navigator.languages));
+      assert.deepEqual([...navigator.languages], ['ja-JP', 'ja']);
+      assert.equal(new Intl.DateTimeFormat().resolvedOptions().locale, 'ja-JP');
+      assert.equal(new Intl.DateTimeFormat(undefined).resolvedOptions().locale, 'ja-JP');
+      assert.equal(new Intl.DateTimeFormat('en-US').resolvedOptions().locale, 'en-US');
+      assert.equal(new Intl.NumberFormat().resolvedOptions().locale, new Intl.NumberFormat('ja-JP').resolvedOptions().locale);
+      // ICU 会把 Collator 的 ja-JP 规范化为 ja，因此与原生传入 ja-JP 的结果对比。
+      assert.equal(new Intl.Collator().resolvedOptions().locale, new Intl.Collator('ja-JP').resolvedOptions().locale);
+      assert.equal(new Intl.NumberFormat().resolvedOptions().locale, 'ja-JP');
+      assert.equal(typeof Intl.DateTimeFormat.supportedLocalesOf, 'function');
+      assert.deepEqual(Intl.DateTimeFormat.supportedLocalesOf(['ja-JP']), ['ja-JP']);
+      assert.equal(typeof Intl.DateTimeFormat('en-US'), 'object');
+      assert.equal(new Date(0).toLocaleDateString(), new Date(0).toLocaleDateString('ja-JP'));
+      assert.notEqual(new Date(0).toLocaleDateString(), new Date(0).toLocaleDateString('en-US'));
+      assert.equal(new Date(0).toLocaleString('de-DE').length > 0, true);
+      assert.equal(typeof (1234.5).toLocaleString(), 'string');
+      // localeCompare(compareString, locales, options)：第 1 参绝不被篡改，仅第 2 参缺省时补入 LOCALE。
+      const compareCalls = [];
+      const nativeCompare = String.prototype.localeCompare;
+      Object.defineProperty(String.prototype, 'localeCompare', {
+        configurable: true,
+        writable: true,
+        value: function (that, ...rest) {
+          compareCalls.push([String(this), that, ...rest]);
+          return nativeCompare.call(this, that, ...rest);
+        },
+      });
+      delete window.__maamLocaleOverride;
+      eval(init);
+      assert.ok('a'.localeCompare('b') < 0);
+      assert.ok('b'.localeCompare('a') > 0);
+      assert.ok('a'.localeCompare('b', 'de') < 0);
+      assert.ok('a'.localeCompare('b', undefined, { sensitivity: 'base' }) < 0);
+      assert.deepEqual(compareCalls, [
+        ['a', 'b', 'ja-JP'],
+        ['b', 'a', 'ja-JP'],
+        ['a', 'b', 'de'],
+        ['a', 'b', 'ja-JP', { sensitivity: 'base' }],
+      ]);
+    "#;
+    run_node_probe(&build_locale_override_init_js("ja-JP"), probe);
+  }
+
+  #[test]
+  fn locale_override_gives_up_on_invalid_tag_without_touching_the_page() {
+    // "en-a" 会让 V8 的 Intl 构造器抛 RangeError：脚本必须先校验并整体放弃，绝不影响页面。
+    let probe = r#"
+      const assert = require('node:assert/strict');
+      globalThis.window = globalThis;
+      const init = require('node:fs').readFileSync(0, 'utf8');
+      const languageBefore = navigator.language;
+      const nativeDTF = Intl.DateTimeFormat;
+      assert.throws(() => new Intl.DateTimeFormat('en-a'), RangeError);
+      eval(init);
+      eval(init);
+      assert.equal(window.__maamLocaleOverride, undefined);
+      assert.equal(navigator.language, languageBefore);
+      assert.equal(Intl.DateTimeFormat, nativeDTF);
+      assert.equal(typeof new Intl.DateTimeFormat().format(0), 'string');
+      assert.equal(typeof new Intl.DateTimeFormat('en-US').format(0), 'string');
+      assert.equal(typeof new Intl.NumberFormat('de').format(1), 'string');
+    "#;
+    assert!(build_locale_override_init_js("en-a").contains("new NativeDTF(LOCALE)"));
+    run_node_probe(&build_locale_override_init_js("en-a"), probe);
+  }
+
+  #[test]
+  fn locale_override_composes_with_timezone_override_in_any_order() {
+    let probe = r#"
+      const assert = require('node:assert/strict');
+      globalThis.window = globalThis;
+      const [tzJs, locJs] = require('node:fs').readFileSync(0, 'utf8').split('\n=====SPLIT=====\n');
+      for (const [first, second] of [[tzJs, locJs], [locJs, tzJs]]) {
+        delete window.__maamTimezoneOverride;
+        delete window.__maamLocaleOverride;
+        eval(first);
+        eval(second);
+        const resolved = Intl.DateTimeFormat().resolvedOptions();
+        assert.equal(resolved.timeZone, 'America/New_York');
+        assert.equal(resolved.locale, 'ja-JP');
+        assert.equal(Intl.DateTimeFormat('en', { timeZone: 'Asia/Tokyo' }).resolvedOptions().timeZone, 'Asia/Tokyo');
+        assert.equal(Intl.DateTimeFormat('en', { timeZone: 'Asia/Tokyo' }).resolvedOptions().locale, 'en');
+        const winter = new Date('2026-01-01T01:00:00Z');
+        assert.equal(winter.getTimezoneOffset(), 300);
+        assert.equal(winter.getHours(), 20);
+        assert.equal(navigator.language, 'ja-JP');
+      }
+    "#;
+    let mut script = build_timezone_override_init_js("America/New_York");
+    script.push_str("\n=====SPLIT=====\n");
+    script.push_str(&build_locale_override_init_js("ja-JP"));
+    run_node_probe(&script, probe);
   }
 }

@@ -256,10 +256,13 @@ fn cue_rpc_headers(cookie_header: &str, token: Option<&str>) -> reqwest::header:
     reqwest::header::HeaderName::from_static("x-client-type"),
     reqwest::header::HeaderValue::from_static("web"),
   );
-  h.insert(
-    reqwest::header::HeaderName::from_static("x-client-locale"),
-    reqwest::header::HeaderValue::from_static("zh-CN"),
-  );
+  // x-client-locale / Accept-Language：账号显式设置 locale 时对齐，未设置保持 zh-CN / 原样。
+  let client_locale = crate::protocol_client::current_account_locale()
+    .unwrap_or_else(|| "zh-CN".to_string());
+  if let Ok(loc) = reqwest::header::HeaderValue::from_str(&client_locale) {
+    h.insert(reqwest::header::HeaderName::from_static("x-client-locale"), loc);
+  }
+  crate::protocol_client::apply_account_accept_language(&mut h);
   if let Ok(cid) = reqwest::header::HeaderValue::from_str(&Uuid::new_v4().to_string()) {
     h.insert(reqwest::header::HeaderName::from_static("x-client-id"), cid);
   }
@@ -1305,10 +1308,12 @@ async fn open_cue_socketio_ws(
       .map(str::trim)
       .filter(|s| !s.is_empty())
       .unwrap_or("Asia/Shanghai");
+    let client_locale = crate::protocol_client::current_account_locale()
+      .unwrap_or_else(|| "zh-CN".to_string());
     let mut q = ws_url.query_pairs_mut();
     q.append_pair("EIO", "4");
     q.append_pair("transport", "websocket");
-    q.append_pair("locale", "zh-CN");
+    q.append_pair("locale", &client_locale);
     q.append_pair("tz", tz);
     q.append_pair("clientType", "web");
     q.append_pair("x-product-name", "manus-agents");
@@ -1328,6 +1333,12 @@ async fn open_cue_socketio_ws(
     }
     headers.insert("Origin", HeaderValue::from_static(CUE_WEB_ORIGIN));
     headers.insert("User-Agent", HeaderValue::from_static(CUE_UA));
+    // 仅账号显式设置 locale 时对齐 Accept-Language，未设置保持原样。
+    if let Some(al) = crate::protocol_client::account_accept_language() {
+      if let Ok(v) = HeaderValue::from_str(&al) {
+        headers.insert("Accept-Language", v);
+      }
+    }
   }
 
   let tcp_stream = match crate::proxy_bridge::connect_proxied_tcp(proxy_url, "api.manus.im", 443).await
@@ -2230,5 +2241,30 @@ mod tests {
       classify_cue_attachment_kind("https://cdn.example.com/clip.mp4", Some("video/mp4"), Some("clip.mp4")),
       "video"
     );
+  }
+
+  #[tokio::test]
+  async fn cue_headers_follow_account_locale_only_when_configured() {
+    let header = |h: &reqwest::header::HeaderMap, name: &str| {
+      h.get(name).and_then(|v| v.to_str().ok()).map(ToOwned::to_owned)
+    };
+    // 未设置 locale：保持原有 zh-CN，且不发送 Accept-Language。
+    let plain = cue_rpc_headers("session_id=tok", Some("tok"));
+    assert_eq!(header(&plain, "x-client-locale").as_deref(), Some("zh-CN"));
+    assert!(plain.get(reqwest::header::ACCEPT_LANGUAGE).is_none());
+
+    crate::protocol_client::with_account_locale(Some("ja-JP".to_string()), async {
+      let localized = cue_rpc_headers("session_id=tok", Some("tok"));
+      assert_eq!(header(&localized, "x-client-locale").as_deref(), Some("ja-JP"));
+      assert_eq!(
+        header(&localized, "accept-language").as_deref(),
+        Some("ja-JP,ja;q=0.9,en;q=0.7")
+      );
+      assert_eq!(header(&localized, "user-agent").as_deref(), Some(CUE_UA));
+    })
+    .await;
+    let after = cue_rpc_headers("session_id=tok", None);
+    assert_eq!(header(&after, "x-client-locale").as_deref(), Some("zh-CN"));
+    assert!(after.get(reqwest::header::ACCEPT_LANGUAGE).is_none());
   }
 }

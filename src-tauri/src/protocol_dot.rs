@@ -216,10 +216,12 @@ fn build_backend_api_headers(session: &DotSessionInfo) -> reqwest::header::Heade
     reqwest::header::HeaderName::from_static("x-openai-codex-window-type"),
     reqwest::header::HeaderValue::from_static("electron"),
   );
-  h.insert(
-    reqwest::header::HeaderName::from_static("oai-language"),
-    reqwest::header::HeaderValue::from_static("en"),
-  );
+  // oai-language：账号显式设置 locale 时用其主语言段（如 ja-JP -> ja），未设置保持 "en"。
+  let oai_language = crate::protocol_client::account_primary_language()
+    .unwrap_or_else(|| "en".to_string());
+  if let Ok(lang) = reqwest::header::HeaderValue::from_str(&oai_language) {
+    h.insert(reqwest::header::HeaderName::from_static("oai-language"), lang);
+  }
   if let Ok(did) = reqwest::header::HeaderValue::from_str(dot_device_id()) {
     h.insert(reqwest::header::HeaderName::from_static("oai-did"), did);
   }
@@ -227,6 +229,8 @@ fn build_backend_api_headers(session: &DotSessionInfo) -> reqwest::header::Heade
     reqwest::header::ACCEPT,
     reqwest::header::HeaderValue::from_static("application/json"),
   );
+  // 仅账号显式设置 locale 时对齐 Accept-Language，未设置保持原样。
+  crate::protocol_client::apply_account_accept_language(&mut h);
   if let Ok(auth) =
     reqwest::header::HeaderValue::from_str(&format!("Bearer {}", session.access_token))
   {
@@ -1948,14 +1952,16 @@ pub async fn fetch_session_info(
     Ok(c) => c,
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
-  let resp = match client
+  let mut session_req = client
     .get(DOT_SESSION_URL)
     .header(reqwest::header::COOKIE, cookie_header)
     .header(reqwest::header::ACCEPT, "application/json")
     .header(reqwest::header::REFERER, "https://chatgpt.com/dots")
-    .header(reqwest::header::ORIGIN, DOT_WEB_ORIGIN)
-    .send()
-    .await
+    .header(reqwest::header::ORIGIN, DOT_WEB_ORIGIN);
+  if let Some(al) = crate::protocol_client::account_accept_language() {
+    session_req = session_req.header(reqwest::header::ACCEPT_LANGUAGE, al);
+  }
+  let resp = match session_req.send().await
   {
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("请求 ChatGPT 会话失败: {e}")),
@@ -2079,6 +2085,8 @@ fn build_asb_headers(session: &DotSessionInfo, accept: &str) -> reqwest::header:
     reqwest::header::HeaderName::from_static("x-openai-product-sku"),
     reqwest::header::HeaderValue::from_static(DOT_PRODUCT_SKU),
   );
+  // 仅账号显式设置 locale 时对齐 Accept-Language，未设置保持原样。
+  crate::protocol_client::apply_account_accept_language(&mut h);
   h
 }
 
@@ -3279,5 +3287,48 @@ mod tests {
     assert_eq!(aeon_detail.plan_used_percent, Some(42));
     assert_eq!(aeon_detail.extra_label.as_deref(), Some("Credits"));
     assert_eq!(aeon_detail.extra_value.as_deref(), Some("18.50"));
+  }
+
+  #[tokio::test]
+  async fn dot_headers_follow_account_locale_only_when_configured() {
+    let sess = DotSessionInfo {
+      access_token: "tok_test".to_string(),
+      account_id: Some("acc_test".to_string()),
+      plan_type: Some("plus".to_string()),
+      display_name: None,
+      email: None,
+      avatar_url: None,
+    };
+    let header = |h: &reqwest::header::HeaderMap, name: &str| {
+      h.get(name).and_then(|v| v.to_str().ok()).map(ToOwned::to_owned)
+    };
+    // 未设置 locale：oai-language 保持 en，且不发送 Accept-Language。
+    let plain = build_backend_api_headers(&sess);
+    assert_eq!(header(&plain, "oai-language").as_deref(), Some("en"));
+    assert!(plain.get(reqwest::header::ACCEPT_LANGUAGE).is_none());
+    let plain_asb = build_asb_headers(&sess, "application/json");
+    assert!(plain_asb.get(reqwest::header::ACCEPT_LANGUAGE).is_none());
+
+    crate::protocol_client::with_account_locale(Some("ja-JP".to_string()), async {
+      let localized = build_backend_api_headers(&sess);
+      // oai-language 取账号主语言段。
+      assert_eq!(header(&localized, "oai-language").as_deref(), Some("ja"));
+      assert_eq!(
+        localized
+          .get(reqwest::header::ACCEPT_LANGUAGE)
+          .and_then(|v| v.to_str().ok()),
+        Some("ja-JP,ja;q=0.9,en;q=0.7")
+      );
+      let localized_asb = build_asb_headers(&sess, "application/json");
+      assert_eq!(
+        localized_asb
+          .get(reqwest::header::ACCEPT_LANGUAGE)
+          .and_then(|v| v.to_str().ok()),
+        Some("ja-JP,ja;q=0.9,en;q=0.7")
+      );
+    })
+    .await;
+    let after = build_backend_api_headers(&sess);
+    assert_eq!(header(&after, "oai-language").as_deref(), Some("en"));
   }
 }

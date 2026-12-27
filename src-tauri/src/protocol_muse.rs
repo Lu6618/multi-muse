@@ -193,6 +193,8 @@ fn muse_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
     reqwest::header::HeaderName::from_static("sec-fetch-dest"),
     reqwest::header::HeaderValue::from_static("empty"),
   );
+  // 仅账号显式设置 locale 时对齐 Accept-Language，未设置保持原样。
+  crate::protocol_client::apply_account_accept_language(&mut h);
   h
 }
 
@@ -6149,5 +6151,22 @@ mod tests {
       extract_muse_sub_action_id_from_script(&js).as_deref(),
       Some("40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63")
     );
+  }
+
+  #[tokio::test]
+  async fn muse_headers_carry_accept_language_only_when_account_locale_is_set() {
+    let plain = muse_headers("session=abc");
+    assert!(plain.get(reqwest::header::ACCEPT_LANGUAGE).is_none());
+    crate::protocol_client::with_account_locale(Some("en-US".to_string()), async {
+      let localized = muse_headers("session=abc");
+      assert_eq!(
+        localized
+          .get(reqwest::header::ACCEPT_LANGUAGE)
+          .and_then(|v| v.to_str().ok()),
+        Some("en-US,en;q=0.9")
+      );
+    })
+    .await;
+    assert!(muse_headers("session=abc").get(reqwest::header::ACCEPT_LANGUAGE).is_none());
   }
 }

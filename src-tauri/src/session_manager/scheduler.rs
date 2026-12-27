@@ -1668,6 +1668,7 @@ mod scheduler_tests {
       proxy_pool_node_id: None,
       proxy_session_nonce: None,
       timezone: None,
+      locale: None,
       avatar_url: None,
       quota_text: None,
       quota_percent: Some(90),

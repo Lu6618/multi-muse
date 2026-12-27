@@ -15,6 +15,7 @@
       proxy_pool_node_id: None,
       proxy_session_nonce: None,
       timezone: None,
+      locale: None,
       avatar_url: None,
       quota_text: None,
       quota_percent: None,
@@ -1754,6 +1755,7 @@
       WarmDesktopEntry {
         account_key: k1.clone(),
         timezone_at_load: None,
+        locale_at_load: None,
         view_instance_id: vid,
         webview_label: "wv-err-test".to_string(),
         popup_label: None,
@@ -1922,6 +1924,7 @@
       WarmDesktopEntry {
         account_key: key.clone(),
         timezone_at_load: None,
+        locale_at_load: None,
         view_instance_id: vid,
         webview_label: "wv-soft-test".to_string(),
         popup_label: None,
@@ -2149,6 +2152,7 @@
       WarmDesktopEntry {
         account_key: key.clone(),
         timezone_at_load: None,
+        locale_at_load: None,
         view_instance_id: vid,
         webview_label: "wv-pingpong".to_string(),
         popup_label: None,
@@ -4006,8 +4010,10 @@
     extra.keep_ready = true;
     extra.proxy_url = Some("http://127.0.0.1:29999".to_string());
 
+    // 本测试验证连接池上限，与默认开启的同代理隔离解耦。
     let settings = AppSettings {
       max_warm_desktop_views: 2,
+      isolate_same_proxy_keep_alive: false,
       ..Default::default()
     };
     let store = AccountsStoreFile {
@@ -4954,4 +4960,119 @@
     assert!(SessionManager::recently_reclaimed(&reclaimed, &key, now));
     reclaimed.insert(key.clone(), now - 15 * 60_000);
     assert!(!SessionManager::recently_reclaimed(&reclaimed, &key, now), "cooldown is over");
+  }
+
+  #[test]
+  fn isolate_same_proxy_keep_alive_defaults_true_and_respects_explicit_false() {
+    assert!(AppSettings::default().isolate_same_proxy_keep_alive);
+    let from_empty: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert!(from_empty.isolate_same_proxy_keep_alive);
+    let explicit_false: AppSettings =
+      serde_json::from_value(serde_json::json!({ "isolateSameProxyKeepAlive": false })).unwrap();
+    assert!(!explicit_false.isolate_same_proxy_keep_alive);
+    let missing_field: AppSettings =
+      serde_json::from_value(serde_json::json!({ "minimizeToTray": false })).unwrap();
+    assert!(missing_field.isolate_same_proxy_keep_alive);
+    assert!(!missing_field.minimize_to_tray);
+  }
+
+  #[test]
+  fn account_record_locale_roundtrips_and_defaults_to_none() {
+    let acc = make_test_account(ProviderId::muse(), "00000000-0000-4000-8000-000000000301", "Locale");
+    assert_eq!(acc.locale, None);
+    let json = serde_json::to_value(&acc).unwrap();
+    assert!(json.get("locale").is_none(), "unset locale must not be serialized");
+    let mut with_locale = acc.clone();
+    with_locale.locale = crate::platform::parse_account_locale("ja-jp").unwrap();
+    assert_eq!(with_locale.locale.as_deref(), Some("ja-JP"));
+    let reloaded: AccountRecord =
+      serde_json::from_value(serde_json::to_value(&with_locale).unwrap()).unwrap();
+    assert_eq!(reloaded.locale.as_deref(), Some("ja-JP"));
+    let from_missing: AccountRecord = serde_json::from_value(json).unwrap();
+    assert_eq!(from_missing.locale, None);
+  }
+
+  #[cfg(desktop)]
+  #[tokio::test]
+  async fn warm_entry_is_only_ready_when_locale_matches_account() {
+    let temp_dir = std::env::temp_dir().join(format!(
+      "mm-locale-ready-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let store_path = temp_dir.join("accounts.json");
+    let mut acc = make_test_account(ProviderId::muse(), "00000000-0000-4000-8000-000000000302", "LocaleWarm");
+    acc.auth_state = AuthState::Authenticated;
+    acc.keep_ready = true;
+    acc.locale = Some("ja-JP".to_string());
+    let key = AccountKey {
+      provider_id: acc.provider_id.clone(),
+      uuid: acc.uuid.clone(),
+    };
+    let initial = AccountsStoreFile {
+      version: crate::storage::STORE_VERSION,
+      accounts: vec![acc],
+      last_committed: None,
+      pending_cleanup: Vec::new(),
+      pending_login_clear: Vec::new(),
+      group_chats: Default::default(),
+      external_agents: Vec::new(),
+      cue_direct_chats: Default::default(),
+      proxy_pools: Vec::new(),
+      custom_providers: Vec::new(),
+      prompt_templates: Vec::new(),
+      notes: Vec::new(),
+      scheduled_tasks: Vec::new(),
+      usage_metrics: Vec::new(),
+      settings: AppSettings::default(),
+    };
+    save_store_atomic(&store_path, &initial).unwrap();
+
+    let mgr = SessionManager::new(temp_dir.clone());
+    let mut locked = mgr.inner.lock().await;
+    let make_entry = |locale_at_load: Option<String>| WarmDesktopEntry {
+      account_key: key.clone(),
+      timezone_at_load: None,
+      locale_at_load,
+      view_instance_id: 7,
+      webview_label: "wv-locale-test".to_string(),
+      popup_label: None,
+      paint_ready: true,
+      input_ready: true,
+      paint_ready_flag: Arc::new(AtomicBool::new(true)),
+      input_ready_flag: Arc::new(AtomicBool::new(true)),
+      staged_painted: true,
+      navigation_reached: true,
+      load_gen: Arc::new(AtomicU64::new(1)),
+      last_url: None,
+      captured_identity_hint: None,
+      watcher_running: false,
+      probe_notify: Arc::new(tokio::sync::Notify::new()),
+      identity_probe: Arc::default(),
+      last_used_ms: 1,
+      warmed_at_ms: 1,
+      reply_pending_until_ms: 0,
+      alive_flag: Arc::new(AtomicBool::new(true)),
+      suspended: AtomicBool::new(false),
+      last_bounds: std::sync::Mutex::new(None),
+      input_frozen: AtomicBool::new(false),
+      profile_verified: true,
+      is_hidden: AtomicBool::new(false),
+      direct_control_active: AtomicBool::new(false),
+      auto_control_active: AtomicBool::new(false),
+      memory_low: AtomicBool::new(false),
+    };
+    // 同步或设置变更把账号 locale 改掉后，旧暖池页面（按旧语言加载）不再算就绪。
+    locked.warm_pool.insert(key.clone(), make_entry(None));
+    assert!(!SessionManager::snapshot_from_locked(&locked).warm_accounts.contains(&key));
+    locked.warm_pool.insert(key.clone(), make_entry(Some("en-US".to_string())));
+    assert!(!SessionManager::snapshot_from_locked(&locked).warm_accounts.contains(&key));
+    locked.warm_pool.insert(key.clone(), make_entry(Some("ja-JP".to_string())));
+    assert!(SessionManager::snapshot_from_locked(&locked).warm_accounts.contains(&key));
+    drop(locked);
+    let _ = std::fs::remove_dir_all(&temp_dir);
   }

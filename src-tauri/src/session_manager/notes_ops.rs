@@ -741,6 +741,7 @@ impl SessionManager {
     key: &AccountKey,
     proxy_url: &Option<Url>,
     timezone: &Option<String>,
+    locale: &Option<String>,
     external_agent: &Option<ExternalAgentRecord>,
     orig_content: &str,
     assistant_msg_id: &str,
@@ -823,6 +824,7 @@ impl SessionManager {
       key.clone(),
       proxy_url.clone(),
       timezone.clone(),
+      locale.clone(),
       external_agent.clone(),
       orig_content.to_string(),
       Vec::new(),
@@ -1251,6 +1253,7 @@ impl SessionManager {
           followup_prompt,
           proxy_url,
           timezone,
+          locale,
           external_agent,
           prep_snap,
           prep_rev,
@@ -1282,6 +1285,7 @@ impl SessionManager {
             .as_ref()
             .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten());
           let timezone = account.as_ref().and_then(|acc| acc.timezone.clone());
+          let locale = account.as_ref().and_then(|acc| acc.locale.clone());
           let alias = account
             .as_ref()
             .map(|a| a.alias.clone())
@@ -1367,6 +1371,7 @@ impl SessionManager {
             followup_prompt,
             proxy_url,
             timezone,
+            locale,
             external_agent,
             Self::snapshot_from_locked(&locked),
             rev,
@@ -1384,6 +1389,7 @@ impl SessionManager {
           key,
           proxy_url,
           timezone,
+          locale,
           external_agent,
           orig_content,
           Vec::new(),

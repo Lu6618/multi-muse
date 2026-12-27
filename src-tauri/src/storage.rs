@@ -466,7 +466,8 @@ pub struct AppSettings {
   pub ui_zoom_percent: u16,
   #[serde(default)]
   pub auto_approve: bool,
-  #[serde(default)]
+  /// 同代理隔离默认开启：同一代理出口的账号不再共享常驻暖池连接。
+  #[serde(default = "default_true")]
   pub isolate_same_proxy_keep_alive: bool,
   #[serde(default = "default_max_warm_desktop_views")]
   pub max_warm_desktop_views: u8,
@@ -521,7 +522,7 @@ impl Default for AppSettings {
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
       auto_approve: false,
-      isolate_same_proxy_keep_alive: false,
+      isolate_same_proxy_keep_alive: true,
       max_warm_desktop_views: default_max_warm_desktop_views(),
       idle_reclaim_mins: default_idle_reclaim_mins(),
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
@@ -678,6 +679,10 @@ pub struct AccountRecord {
   pub proxy_session_nonce: Option<String>,
   #[serde(default)]
   pub timezone: Option<String>,
+  /// 账号语言标签（BCP-47，如 en-US / zh-CN / ja-JP）。设置后对齐 WebView locale、
+  /// navigator.language 与原生协议 Accept-Language；未设置时保持系统默认。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub locale: Option<String>,
   #[serde(default)]
   pub avatar_url: Option<String>,
   #[serde(default)]
@@ -1561,6 +1566,22 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+      // 账号语言标签：缺省为 None；非法值不丢弃整条账号，仅置空并标记回写。
+      let raw_locale = item_obj
+        .get("locale")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+      let locale = match raw_locale {
+        Some(raw) => match crate::platform::parse_account_locale(&raw) {
+          Ok(loc) => loc,
+          Err(_) => {
+            dirty = true;
+            None
+          }
+        },
+        None => None,
+      };
       let avatar_url = item_obj
         .get("avatarUrl")
         .or_else(|| item_obj.get("avatar_url"))
@@ -1698,6 +1719,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         proxy_pool_node_id,
         proxy_session_nonce,
         timezone,
+        locale,
         avatar_url,
         quota_text,
         quota_percent,
@@ -3965,6 +3987,7 @@ mod tests {
       proxy_pool_node_id: None,
       proxy_session_nonce: None,
       timezone: None,
+      locale: None,
       avatar_url: Some(big_avatar.clone()),
       quota_text: None,
       quota_percent: None,
@@ -3998,5 +4021,50 @@ mod tests {
     assert_eq!(remaining_b64, 0);
 
     let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn app_settings_isolate_same_proxy_keep_alive_defaults_true() {
+    assert!(super::AppSettings::default().isolate_same_proxy_keep_alive);
+    let from_empty: super::AppSettings =
+      serde_json::from_value(json!({})).expect("settings must deserialize from defaults");
+    assert!(from_empty.isolate_same_proxy_keep_alive);
+    let explicit_false: super::AppSettings =
+      serde_json::from_value(json!({ "isolateSameProxyKeepAlive": false })).expect("explicit false");
+    assert!(!explicit_false.isolate_same_proxy_keep_alive);
+    let roundtrip: super::AppSettings =
+      serde_json::from_str(&serde_json::to_string(&from_empty).unwrap()).unwrap();
+    assert!(roundtrip.isolate_same_proxy_keep_alive);
+    // 迁移：显式写过 false 的旧 accounts.json 尊重原值，缺省字段自动启用。
+    let (store_false, _) = migrate_from_value(
+      json!({ "version": 2, "accounts": [], "settings": { "isolateSameProxyKeepAlive": false } }),
+    )
+    .unwrap();
+    assert!(!store_false.settings.isolate_same_proxy_keep_alive);
+    let (store_missing, _) = migrate_from_value(json!({ "version": 2, "accounts": [] })).unwrap();
+    assert!(store_missing.settings.isolate_same_proxy_keep_alive);
+  }
+
+  #[test]
+  fn account_locale_migrates_and_omits_when_unset() {
+    let raw = json!({
+      "version": 2,
+      "accounts": [
+        { "providerId": "muse", "uuid": "00000000-0000-4000-8000-0000000000a1", "alias": "ja", "locale": " ja-jp " },
+        { "providerId": "hark", "uuid": "00000000-0000-4000-8000-0000000000a2", "alias": "none" },
+        { "providerId": "dot", "uuid": "00000000-0000-4000-8000-0000000000a3", "alias": "bad", "locale": "en US" }
+      ]
+    });
+    let (store, dirty) = migrate_from_value(raw).expect("migrate locale");
+    assert_eq!(store.accounts[0].locale.as_deref(), Some("ja-JP"));
+    assert_eq!(store.accounts[1].locale, None);
+    assert_eq!(store.accounts[2].locale, None);
+    assert!(dirty, "invalid locale should mark the store dirty for rewrite");
+    let serialized = serde_json::to_value(&store.accounts[1]).unwrap();
+    assert!(serialized.get("locale").is_none());
+    let serialized_ja = serde_json::to_value(&store.accounts[0]).unwrap();
+    assert_eq!(serialized_ja.get("locale").and_then(|v| v.as_str()), Some("ja-JP"));
+    let reloaded: super::AccountRecord = serde_json::from_value(serialized_ja).unwrap();
+    assert_eq!(reloaded.locale.as_deref(), Some("ja-JP"));
   }
 }

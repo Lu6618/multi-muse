@@ -449,6 +449,8 @@ impl SessionManager {
     let mut keep_ready_conflicts: Vec<String> = Vec::new();
     let mut proxy_changed_keys: Vec<AccountKey> = Vec::new();
     let mut lightweight_changed_keys: Vec<AccountKey> = Vec::new();
+    // 同步改动了 timezone / locale 的账号：需失效暖池并重建活跃视图，避免残留旧注入脚本。
+    let mut env_changed_keys: Vec<AccountKey> = Vec::new();
     #[cfg(desktop)]
     let mut proxy_reload_keys: Vec<AccountKey> = Vec::new();
     let mut pending_cookie_writes: Vec<(
@@ -696,6 +698,10 @@ impl SessionManager {
           .timezone
           .as_deref()
           .and_then(|t| platform::parse_account_timezone(t).ok().flatten());
+        let locale_valid = incoming
+          .locale
+          .as_deref()
+          .and_then(|l| platform::parse_account_locale(l).ok().flatten());
 
         if let Some(existing) = locked.store.accounts.iter_mut().find(|a| {
           a.provider_id == incoming.provider_id && a.uuid == incoming.uuid
@@ -749,8 +755,23 @@ impl SessionManager {
               });
             }
           }
+          let tz_changed = tz_valid
+            .as_deref()
+            .is_some_and(|tz| existing.timezone.as_deref() != Some(tz));
+          let locale_changed = locale_valid
+            .as_deref()
+            .is_some_and(|loc| existing.locale.as_deref() != Some(loc));
+          if tz_changed || locale_changed {
+            env_changed_keys.push(AccountKey {
+              provider_id: existing.provider_id.clone(),
+              uuid: existing.uuid.clone(),
+            });
+          }
           if tz_valid.is_some() {
             existing.timezone = tz_valid;
+          }
+          if locale_valid.is_some() {
+            existing.locale = locale_valid;
           }
           if existing.avatar_url.is_none() && incoming.avatar_url.is_some() {
             existing.avatar_url = incoming.avatar_url;
@@ -845,6 +866,7 @@ impl SessionManager {
             rec.proxy_session_nonce = None;
           }
           rec.timezone = tz_valid;
+          rec.locale = locale_valid;
           rec.auth_state = AuthState::Unknown;
           rec.cookie_expires_at_ms = None;
           rec.cookie_session_only = false;
@@ -1234,6 +1256,22 @@ impl SessionManager {
             .is_some_and(|s| &s.account_key == key)
             && !lightweight_changed_keys.contains(key)
           {
+            proxy_reload_keys.push(key.clone());
+          }
+          if let Some(entry) = locked.warm_pool.remove(key) {
+            Self::close_warm_entry(app, entry);
+          }
+        }
+        // 同步改动了 timezone / locale：与代理变更同样失效暖池页面（旧 document-start 脚本
+        // 已按旧时区 / 旧语言注入），并重建当前活跃视图。
+        for key in &env_changed_keys {
+          if proxy_changed_keys.contains(key) || lightweight_changed_keys.contains(key) {
+            continue;
+          }
+          locked.prewarm_failed.remove(key);
+          locked.keep_ready_errors.remove(key);
+          locked.muse_vm_keep_alive_state.remove(key);
+          if locked.active_slot.as_ref().is_some_and(|s| &s.account_key == key) {
             proxy_reload_keys.push(key.clone());
           }
           if let Some(entry) = locked.warm_pool.remove(key) {

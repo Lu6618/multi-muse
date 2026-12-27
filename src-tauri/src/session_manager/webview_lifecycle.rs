@@ -902,7 +902,9 @@ impl SessionManager {
           let warm_state = locked.warm_pool.get(&key).and_then(|entry| {
             // A sync can update the account while its cached page is still open.
             // Recreate the view on selection so its document-start script matches.
-            if entry.timezone_at_load != locked.store.accounts[account_idx].timezone {
+            if entry.timezone_at_load != locked.store.accounts[account_idx].timezone
+              || entry.locale_at_load != locked.store.accounts[account_idx].locale
+            {
               return None;
             }
             if app.get_webview(&entry.webview_label).is_some() {
@@ -1420,6 +1422,7 @@ impl SessionManager {
     profile_dir: &std::path::Path,
     proxy_url: Option<&Url>,
     timezone: Option<&str>,
+    locale: Option<&str>,
     webview_label: &str,
     view_instance_id: u64,
     allow_blank: Arc<AtomicBool>,
@@ -1524,11 +1527,29 @@ impl SessionManager {
     }
 
     let timezone_js = timezone.map(platform::build_timezone_override_init_js);
+    // 时区 / 语言 / WebRTC 脚本均注入到全部 frame（含 iframe），避免子帧检测到不一致的时区、
+    // navigator.language 或绕过 WebRTC 防泄漏。
     #[cfg(not(windows))]
     if let Some(ref tz_script) = timezone_js {
-      builder = builder.initialization_script(tz_script);
+      builder = builder.initialization_script_for_all_frames(tz_script);
     }
     let popup_timezone_js = timezone_js;
+
+    // 按账号语言覆写 navigator.language / Intl 默认 locale（主视图 + 弹窗，含 iframe）。
+    let locale_js = locale.map(platform::build_locale_override_init_js);
+    #[cfg(not(windows))]
+    if let Some(ref loc_script) = locale_js {
+      builder = builder.initialization_script_for_all_frames(loc_script);
+    }
+    let popup_locale_js = locale_js;
+
+    // 仅带代理的账号注入 WebRTC 防泄漏脚本，无代理账号零影响。
+    #[cfg(not(windows))]
+    if proxy_url.is_some() {
+      builder = builder
+        .initialization_script_for_all_frames(platform::build_webrtc_leak_guard_init_js());
+    }
+    let popup_needs_webrtc_guard = proxy_url.is_some();
 
     let mut builder = builder
     .on_navigation(move |url| {
@@ -1678,6 +1699,7 @@ impl SessionManager {
       let popup_app_dl = app_for_popup_dl.clone();
       let popup_pending_dl = Arc::clone(&pending_for_popup_dl);
       let popup_tz_js = popup_timezone_js.clone();
+      let popup_loc_js = popup_locale_js.clone();
 
       let popup_builder = tauri::WebviewWindowBuilder::new(
         &app_for_popup,
@@ -1691,10 +1713,25 @@ impl SessionManager {
         WEBVIEW_AUTO_APPROVE_WATCHER_JS,
       ));
       let popup_builder = if let Some(ref tz_script) = popup_tz_js {
-        popup_builder.initialization_script(tz_script)
+        popup_builder.initialization_script_for_all_frames(tz_script)
       } else {
         popup_builder
       };
+      #[cfg(not(windows))]
+      let popup_builder = if let Some(ref loc_script) = popup_loc_js {
+        popup_builder.initialization_script_for_all_frames(loc_script)
+      } else {
+        popup_builder
+      };
+      #[cfg(not(windows))]
+      let popup_builder = if popup_needs_webrtc_guard {
+        popup_builder
+          .initialization_script_for_all_frames(platform::build_webrtc_leak_guard_init_js())
+      } else {
+        popup_builder
+      };
+      #[cfg(windows)]
+      let _ = (popup_loc_js, popup_needs_webrtc_guard);
       let popup_builder = popup_builder
       .title(&popup_title)
       .on_download(move |_wv, event| {
@@ -1880,7 +1917,7 @@ impl SessionManager {
       let _ = profile_dir;
       builder = builder
         .data_store_identifier(*parsed_uuid.as_bytes())
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
+        .user_agent(platform::macos_safari_user_agent());
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -2069,7 +2106,7 @@ impl SessionManager {
     alive_flag: &Arc<AtomicBool>,
     load_gen: &Arc<AtomicU64>,
   ) -> Result<Option<tauri::Error>, String> {
-    let (proxy_url, timezone, provider_spec, paint_flag, input_flag) = {
+    let (proxy_url, timezone, locale, provider_spec, paint_flag, input_flag) = {
       let locked = self.inner.lock().await;
       if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
         return Ok(None);
@@ -2090,6 +2127,7 @@ impl SessionManager {
       (
         Self::resolve_account_effective_proxy(&locked.store, account)?,
         account.timezone.clone(),
+        account.locale.clone(),
         spec,
         pf,
         inf,
@@ -2103,6 +2141,7 @@ impl SessionManager {
       profile_dir,
       proxy_url.as_ref(),
       timezone.as_deref(),
+      locale.as_deref(),
       webview_label,
       view_instance_id,
       Arc::new(AtomicBool::new(true)),
@@ -2208,7 +2247,7 @@ impl SessionManager {
     load_gen: &Arc<AtomicU64>,
   ) -> Result<(), String> {
     let _ = load_gen;
-    let (proxy_url, timezone, uuid, profile_dir, entry_url_str) = {
+    let (proxy_url, timezone, locale, uuid, profile_dir, entry_url_str) = {
       let mut locked = self.inner.lock().await;
       if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
         drop(locked);
@@ -2226,9 +2265,10 @@ impl SessionManager {
         .ok_or_else(|| "账号不存在，已阻止加载".to_string())?;
       let proxy_url = Self::resolve_account_effective_proxy(&locked.store, account)?;
       let timezone = account.timezone.clone();
+      let locale = account.locale.clone();
       let uuid = Uuid::parse_str(&key.uuid).map_err(|err| format!("非法 UUID: {err}"))?;
       let profile_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
-      (proxy_url, timezone, uuid, profile_dir, pending_url.unwrap_or(spec.info.entry_url))
+      (proxy_url, timezone, locale, uuid, profile_dir, pending_url.unwrap_or(spec.info.entry_url))
     };
     let uses_proxy = proxy_url.is_some();
 
@@ -2237,12 +2277,17 @@ impl SessionManager {
     #[cfg(windows)]
     {
       let _ = uuid;
-      platform::verify_and_configure_windows_webview(webview, &profile_dir, timezone.as_deref())
-        .await?;
+      platform::verify_and_configure_windows_webview(
+        webview,
+        &profile_dir,
+        timezone.as_deref(),
+        locale.as_deref(),
+      )
+      .await?;
     }
     #[cfg(target_os = "macos")]
     {
-      let _ = (&profile_dir, &timezone);
+      let _ = (&profile_dir, &timezone, &locale);
       let on_failed: Option<Box<dyn Fn() + Send + 'static>> = if uses_proxy {
         let mgr = Arc::clone(self);
         let app = app.clone();
@@ -2270,7 +2315,7 @@ impl SessionManager {
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
-      let _ = timezone;
+      let _ = (timezone, locale);
       platform::verify_desktop_profile_binding(webview, uuid, &profile_dir).await?;
     }
     #[cfg(windows)]
@@ -2479,6 +2524,7 @@ impl SessionManager {
         WarmDesktopEntry {
           account_key: key.clone(),
           timezone_at_load: account.timezone.clone(),
+          locale_at_load: account.locale.clone(),
           view_instance_id,
           webview_label: webview_label.clone(),
           popup_label: None,
@@ -3306,6 +3352,7 @@ impl SessionManager {
         WarmDesktopEntry {
           account_key: key.clone(),
           timezone_at_load: account.timezone.clone(),
+          locale_at_load: account.locale.clone(),
           view_instance_id,
           webview_label: webview_label.clone(),
           popup_label: None,
@@ -3717,15 +3764,31 @@ impl SessionManager {
   }
 
   #[cfg(mobile)]
-  pub(super) fn build_mobile_session_init_script(timezone: Option<&str>, auto_approve: bool) -> Option<String> {
+  pub(super) fn build_mobile_session_init_script(
+    locale: Option<&str>,
+    timezone: Option<&str>,
+    has_proxy: bool,
+    auto_approve: bool,
+  ) -> Option<String> {
     let flag = if auto_approve { "true" } else { "false" };
     let approve_js = format!(
       "(() => {{\n  if (window !== window.top) return;\n  window.__maamAutoApprove = {flag};\n{WEBVIEW_AUTO_APPROVE_WATCHER_JS}\n  if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher();\n  if (window.__maamAutoApprove === true && typeof window.__maamScanAutoApprove === 'function') {{\n    window.__maamScanAutoApprove();\n  }}\n}})();"
     );
-    match timezone.map(platform::build_timezone_override_init_js) {
-      Some(tz_js) if !tz_js.trim().is_empty() => Some(format!("{tz_js}\n{approve_js}")),
-      _ => Some(approve_js),
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(loc) = locale.map(str::trim).filter(|s| !s.is_empty()) {
+      parts.push(platform::build_locale_override_init_js(loc));
     }
+    if let Some(tz_js) = timezone.map(platform::build_timezone_override_init_js) {
+      if !tz_js.trim().is_empty() {
+        parts.push(tz_js);
+      }
+    }
+    // 仅带代理的账号注入 WebRTC 防泄漏脚本，无代理账号零影响。
+    if has_proxy {
+      parts.push(platform::build_webrtc_leak_guard_init_js().to_string());
+    }
+    parts.push(approve_js);
+    Some(parts.join("\n"))
   }
 
   #[cfg(mobile)]
@@ -3791,10 +3854,7 @@ impl SessionManager {
       (spec, target_entry_url)
     };
 
-    let timezone_init_script = Self::build_mobile_session_init_script(
-      account.timezone.as_deref(),
-      self.auto_approve.load(Ordering::SeqCst),
-    );
+    // 先解析代理（含本地代理桥），再按是否带代理决定是否注入 WebRTC 防泄漏脚本。
     let resolved_mobile_proxy_upstream = {
       let locked = self.inner.lock().await;
       Self::resolve_account_effective_proxy_strict(&locked.store, &account)
@@ -3820,6 +3880,12 @@ impl SessionManager {
         return Ok(Self::snapshot_from_locked(&locked));
       }
     };
+    let timezone_init_script = Self::build_mobile_session_init_script(
+      account.locale.as_deref(),
+      account.timezone.as_deref(),
+      resolved_mobile_proxy.is_some(),
+      self.auto_approve.load(Ordering::SeqCst),
+    );
     let payload = crate::platform::mobile::OpenMobileAccountPayload {
       provider_id: account.provider_id.as_str().to_string(),
       provider_name: spec.info.short_name,
@@ -4513,7 +4579,7 @@ impl SessionManager {
       return;
     };
 
-    let (proxy, profile_dir) = {
+    let (proxy, profile_dir, timezone, locale) = {
       let locked = self.inner.lock().await;
       if !Self::is_view_instance_valid(&locked, &key, view_instance_id) {
         return;
@@ -4534,7 +4600,7 @@ impl SessionManager {
         return;
       };
       let p_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
-      (proxy_opt, p_dir)
+      (proxy_opt, p_dir, acc.timezone.clone(), acc.locale.clone())
     };
 
     let root_meta_url = Url::parse("https://www.meta.com/").unwrap_or_else(|_| meta_home_url.clone());
@@ -4611,13 +4677,31 @@ impl SessionManager {
           })
           .unwrap_or(false)
       });
+      // Meta 身份探测临时视图：带代理时同样注入 WebRTC 防泄漏，并对齐时区 / 语言（含 iframe）。
+      #[cfg(not(windows))]
+      {
+        if let Some(ref tz) = timezone {
+          builder = builder
+            .initialization_script_for_all_frames(platform::build_timezone_override_init_js(tz));
+        }
+        if let Some(ref loc) = locale {
+          builder =
+            builder.initialization_script_for_all_frames(platform::build_locale_override_init_js(loc));
+        }
+        if proxy.is_some() {
+          builder = builder
+            .initialization_script_for_all_frames(platform::build_webrtc_leak_guard_init_js());
+        }
+      }
+      #[cfg(windows)]
+      let _ = (&timezone, &locale);
 
       #[cfg(target_os = "macos")]
       {
         let _ = &proxy;
         builder = builder
           .data_store_identifier(*parsed_uuid.as_bytes())
-          .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
+          .user_agent(platform::macos_safari_user_agent());
       }
       #[cfg(not(target_os = "macos"))]
       {

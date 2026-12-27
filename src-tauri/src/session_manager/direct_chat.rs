@@ -220,7 +220,7 @@ impl SessionManager {
     key: AccountKey,
     emit_notice: bool,
   ) -> Result<ManagerSnapshot, String> {
-    let (proxy_url, profile_dir, bound_thread_url) = {
+    let (proxy_url, locale, profile_dir, bound_thread_url) = {
       let locked = self.inner.lock().await;
       let acc = locked
         .store
@@ -240,6 +240,7 @@ impl SessionManager {
         .and_then(|c| c.thread_url.clone());
       (
         Self::resolve_account_effective_proxy(&locked.store, &acc)?,
+        acc.locale.clone(),
         locked.app_data_dir.join("profiles").join(&key.uuid),
         bound_thread_url,
       )
@@ -249,6 +250,8 @@ impl SessionManager {
       .await
       .unwrap_or_default();
 
+    // 账号显式设置 locale 时，状态刷新的原生协议请求同样对齐 Accept-Language。
+    crate::protocol_client::with_account_locale(locale, async {
     if key.provider_id.is_hark() {
       match crate::protocol_hark::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
         crate::protocol_client::ProtocolOutcome::Ok(st) => {
@@ -469,6 +472,7 @@ impl SessionManager {
     } else {
       self.refresh_cue_account_status(app, &key.uuid).await
     }
+    }).await
   }
 
   pub async fn set_account_lightweight_chat(
@@ -951,9 +955,9 @@ impl SessionManager {
       provider_id: provider_id.clone(),
       uuid: uuid.clone(),
     };
-    let (proxy_url, timezone, external_agent, bound_thread_url, last_remote_event_id, context_prompt, user_msg_id, assistant_msg_id, snap) = {
+    let (proxy_url, timezone, locale, external_agent, bound_thread_url, last_remote_event_id, context_prompt, user_msg_id, assistant_msg_id, snap) = {
       let mut locked = self.inner.lock().await;
-      let (alias, proxy_url, timezone, external_agent, active_cue_agent) = if provider_id.is_external() {
+      let (alias, proxy_url, timezone, locale, external_agent, active_cue_agent) = if provider_id.is_external() {
         let ext = locked
           .store
           .external_agents
@@ -961,7 +965,7 @@ impl SessionManager {
           .find(|e| e.account_key() == key)
           .ok_or_else(|| "未找到对应的 API / CLI 成员配置".to_string())?
           .clone();
-        (ext.name.clone(), None, None, Some(ext), None)
+        (ext.name.clone(), None, None, None, Some(ext), None)
       } else {
         let spec = resolve_provider(&provider_id)
           .ok_or_else(|| "未找到对应的服务配置".to_string())?;
@@ -986,6 +990,7 @@ impl SessionManager {
               .and_then(|p| p.timezone.clone())
           })
         });
+        let locale = acc.locale.clone();
         let cue_prof = if key.provider_id.is_cue() {
           acc.active_cue_agent_uid
             .as_deref()
@@ -995,7 +1000,7 @@ impl SessionManager {
         } else {
           None
         };
-        (acc.alias, proxy_url, timezone, None, cue_prof)
+        (acc.alias, proxy_url, timezone, locale, None, cue_prof)
       };
 
       let now = now_ms();
@@ -1126,7 +1131,7 @@ impl SessionManager {
         },
       );
       let snap = Self::snapshot_from_locked(&locked);
-      (proxy_url, timezone, external_agent, bound_thread, last_remote_event_id, ctx_prompt, user_msg_id, assistant_id, snap)
+      (proxy_url, timezone, locale, external_agent, bound_thread, last_remote_event_id, ctx_prompt, user_msg_id, assistant_id, snap)
     };
     if key.provider_id.is_cue() {
       self.cancel_group_cue_watcher_for_account(&key.uuid);
@@ -1137,6 +1142,7 @@ impl SessionManager {
       key,
       proxy_url,
       timezone,
+      locale,
       external_agent,
       content,
       atts,
@@ -1158,6 +1164,7 @@ impl SessionManager {
     key: AccountKey,
     proxy_url: Option<Url>,
     timezone: Option<String>,
+    locale: Option<String>,
     external_agent: Option<ExternalAgentRecord>,
     content: String,
     attachments: Vec<crate::protocol_client::DirectUploadAttachment>,
@@ -1176,6 +1183,8 @@ impl SessionManager {
     let app_handle = app.clone();
     let orig_content = content.clone();
     tauri::async_runtime::spawn(async move {
+      // 账号显式设置 locale 时，本次对话的全部原生协议请求对齐 Accept-Language。
+      crate::protocol_client::with_account_locale(locale.clone(), async move {
       let turn_started = std::time::Instant::now();
       if let Some(ext) = external_agent {
         let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -1279,6 +1288,7 @@ impl SessionManager {
                 &key,
                 &proxy_url,
                 &timezone,
+                &locale,
                 &Some(ext),
                 &orig_content,
                 &assistant_msg_id,
@@ -1635,6 +1645,7 @@ impl SessionManager {
               &key,
               &proxy_url,
               &timezone,
+              &locale,
               &None,
               &orig_content,
               &assistant_msg_id,
@@ -1750,6 +1761,7 @@ impl SessionManager {
           }
         }
       }
+      }).await
     });
   }
 
@@ -1840,9 +1852,9 @@ impl SessionManager {
       provider_id: provider_id.clone(),
       uuid: uuid.clone(),
     };
-    let (proxy_url, timezone, external_agent, content, bound_thread_url, last_remote_event_id, context_prompt, retry_user_id, snap) = {
+    let (proxy_url, timezone, locale, external_agent, content, bound_thread_url, last_remote_event_id, context_prompt, retry_user_id, snap) = {
       let mut locked = self.inner.lock().await;
-      let (proxy_url, timezone, external_agent) = if provider_id.is_external() {
+      let (proxy_url, timezone, locale, external_agent) = if provider_id.is_external() {
         let ext = locked
           .store
           .external_agents
@@ -1850,7 +1862,7 @@ impl SessionManager {
           .find(|e| e.account_key() == key)
           .ok_or_else(|| "未找到对应的 API / CLI 成员配置".to_string())?
           .clone();
-        (None, None, Some(ext))
+        (None, None, None, Some(ext))
       } else {
         let spec = resolve_provider(&provider_id)
           .ok_or_else(|| "未找到对应的服务配置".to_string())?;
@@ -1875,7 +1887,8 @@ impl SessionManager {
               .and_then(|p| p.timezone.clone())
           })
         });
-        (proxy_url, timezone, None)
+        let locale = acc.locale.clone();
+        (proxy_url, timezone, locale, None)
       };
       let cue_role_prof = if key.provider_id.is_cue() {
         locked
@@ -1949,7 +1962,7 @@ impl SessionManager {
       target_msg.pending_approval = None;
       self.schedule_debounced_store_save();
       let snap = Self::snapshot_from_locked(&locked);
-      (proxy_url, timezone, external_agent, prompt, bound_thread, last_remote_event_id, ctx_prompt, retry_user_id, snap)
+      (proxy_url, timezone, locale, external_agent, prompt, bound_thread, last_remote_event_id, ctx_prompt, retry_user_id, snap)
     };
     if key.provider_id.is_cue() {
       self.cancel_group_cue_watcher_for_account(&key.uuid);
@@ -1960,6 +1973,7 @@ impl SessionManager {
       key,
       proxy_url,
       timezone,
+      locale,
       external_agent,
       content,
       Vec::new(),
@@ -1992,7 +2006,7 @@ impl SessionManager {
       uuid: uuid.clone(),
     };
 
-    let (proxy_url, bound_thread_url, approval, base_text, snap) = {
+    let (proxy_url, locale, bound_thread_url, approval, base_text, snap) = {
       let mut locked = self.inner.lock().await;
       let spec = resolve_provider(&provider_id)
         .ok_or_else(|| "未找到对应的服务配置".to_string())?;
@@ -2007,6 +2021,7 @@ impl SessionManager {
         return Err(format!("请先完成该 {} 账号的登录授权", spec.info.short_name));
       }
       let proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)?;
+      let locale = acc.locale.clone();
       let pos = locked
         .store
         .cue_direct_chats
@@ -2039,7 +2054,7 @@ impl SessionManager {
       });
       self.schedule_debounced_store_save();
       let snap = Self::snapshot_from_locked(&locked);
-      (proxy_url, bound_thread, approval, base_text, snap)
+      (proxy_url, locale, bound_thread, approval, base_text, snap)
     };
     self.emit_snapshot(app, &snap);
 
@@ -2051,6 +2066,8 @@ impl SessionManager {
     let app_handle = app.clone();
     let mid = msg_id.to_string();
     tauri::async_runtime::spawn(async move {
+      // 账号显式设置 locale 时，授权续写的原生协议请求对齐 Accept-Language。
+      crate::protocol_client::with_account_locale(locale, async move {
       let cancel_key = (key.provider_id.clone(), key.uuid.clone(), mid.clone());
       let cookie_header = mgr
         .read_protocol_cookie_header_for_key(&app_handle, &key)
@@ -2281,6 +2298,7 @@ impl SessionManager {
             .await;
         }
       }
+      }).await
     });
 
     Ok(snap)
@@ -2299,7 +2317,7 @@ impl SessionManager {
       return Err("审批决策参数不能为空".to_string());
     }
 
-    let (approval, member_key, base_text, bound_thread_url, proxy_url, app_data_dir, snap) = {
+    let (approval, member_key, base_text, bound_thread_url, proxy_url, locale, app_data_dir, snap) = {
       let mut locked = self.inner.lock().await;
       let g_idx = locked
         .store
@@ -2350,6 +2368,8 @@ impl SessionManager {
       msg_mut.status = GroupReplyStatus::Streaming;
       msg_mut.error = None;
       self.schedule_debounced_store_save();
+      let locale = Self::find_group_member_account_locked(&locked, &member_key)
+        .and_then(|acc| acc.locale.clone());
       let snap = Self::snapshot_from_locked(&locked);
       (
         approval,
@@ -2357,6 +2377,7 @@ impl SessionManager {
         base_text,
         bound_thread,
         proxy_url,
+        locale,
         locked.app_data_dir.clone(),
         snap,
       )
@@ -2393,6 +2414,8 @@ impl SessionManager {
     let gid = group_id.clone();
     let mid = msg_id.clone();
     tauri::async_runtime::spawn(async move {
+      // 账号显式设置 locale 时，群聊授权续写的原生协议请求对齐 Accept-Language。
+      crate::protocol_client::with_account_locale(locale, async move {
       let base_key = base_account_key(&member_key);
       let cookie_header = mgr
         .read_protocol_cookie_header_for_key(&app_handle, &base_key)
@@ -2594,6 +2617,7 @@ impl SessionManager {
             .await;
         }
       }
+      }).await
     });
 
     Ok(snap)

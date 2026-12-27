@@ -1219,13 +1219,19 @@ fn attach_builtin_browser_tab_sync(
         0xa9, 0xe1, 0x70, 0x07, 0xb2, 0x4b, 0x4c, 0x11, 0x9a, 0x8e, 0x31, 0x5c, 0x67, 0x90, 0xab,
         0x01,
       ])
-      .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
+      .user_agent(crate::platform::macos_safari_user_agent());
   }
   #[cfg(not(target_os = "macos"))]
   {
     let profile_dir = app_data_dir.join("builtin-browser-profile");
     let _ = std::fs::create_dir_all(&profile_dir);
     builder = builder.data_directory(profile_dir);
+  }
+  // 仅带代理的内置浏览器标签注入 WebRTC 防泄漏脚本（全部 frame，含 iframe）。
+  #[cfg(not(windows))]
+  if proxy_url.is_some() {
+    builder = builder
+      .initialization_script_for_all_frames(crate::platform::build_webrtc_leak_guard_init_js());
   }
   #[cfg(windows)]
   {

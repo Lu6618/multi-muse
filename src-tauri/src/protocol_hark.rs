@@ -50,6 +50,8 @@ fn hark_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
     reqwest::header::ACCEPT,
     reqwest::header::HeaderValue::from_static("application/json"),
   );
+  // 仅账号显式设置 locale 时对齐 Accept-Language，未设置保持原样。
+  crate::protocol_client::apply_account_accept_language(&mut h);
   h
 }
 
@@ -2502,5 +2504,26 @@ mod hark_utf8_security_tests {
     });
     let (_, _, detail2) = parse_hark_billing_summary(&with_prefix).expect("should parse");
     assert_eq!(detail2.plan_label, "Pro · 每日");
+  }
+
+  #[tokio::test]
+  async fn hark_headers_carry_accept_language_only_when_account_locale_is_set() {
+    let plain = hark_headers("session=abc");
+    assert!(plain.get(reqwest::header::ACCEPT_LANGUAGE).is_none());
+    assert_eq!(
+      plain.get(reqwest::header::ORIGIN).and_then(|v| v.to_str().ok()),
+      Some("https://app.hark.com")
+    );
+    crate::protocol_client::with_account_locale(Some("zh-CN".to_string()), async {
+      let localized = hark_headers("session=abc");
+      assert_eq!(
+        localized
+          .get(reqwest::header::ACCEPT_LANGUAGE)
+          .and_then(|v| v.to_str().ok()),
+        Some("zh-CN,zh;q=0.9,en;q=0.7")
+      );
+    })
+    .await;
+    assert!(hark_headers("session=abc").get(reqwest::header::ACCEPT_LANGUAGE).is_none());
   }
 }

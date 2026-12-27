@@ -71,6 +71,8 @@ fn common_headers(cookie_header: &str, content_type: &str, accept: &str, ua: &st
     HeaderName::from_static("agw-js-conv"),
     HeaderValue::from_static("str"),
   );
+  // 仅账号显式设置 locale 时对齐 Accept-Language，未设置保持原样。
+  crate::protocol_client::apply_account_accept_language(&mut h);
   h
 }
 
@@ -2509,5 +2511,25 @@ mod tests {
     assert_eq!(acc.media[1].url, "https://cdn.doubao.com/gen/vid-01.mp4");
     assert_eq!(acc.media[2].kind, "document");
     assert_eq!(acc.media[2].name.as_deref(), Some("notes.txt"));
+  }
+
+  #[tokio::test]
+  async fn xiaodou_headers_carry_accept_language_only_when_account_locale_is_set() {
+    let plain = json_headers("sessionid=abc", "application/json");
+    assert!(plain.get(reqwest::header::ACCEPT_LANGUAGE).is_none());
+    crate::protocol_client::with_account_locale(Some("ja-JP".to_string()), async {
+      let localized = json_headers("sessionid=abc", "application/json");
+      assert_eq!(
+        localized.get(reqwest::header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()),
+        Some("ja-JP,ja;q=0.9,en;q=0.7")
+      );
+      let web = web_headers("sessionid=abc");
+      assert_eq!(
+        web.get(reqwest::header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()),
+        Some("ja-JP,ja;q=0.9,en;q=0.7")
+      );
+    })
+    .await;
+    assert!(im_headers("sessionid=abc").get(reqwest::header::ACCEPT_LANGUAGE).is_none());
   }
 }

@@ -406,6 +406,7 @@ struct AppliedDesktopLayout {
 struct WarmDesktopEntry {
   account_key: AccountKey,
   timezone_at_load: Option<String>,
+  locale_at_load: Option<String>,
   view_instance_id: u64,
   webview_label: String,
   popup_label: Option<String>,
@@ -2429,7 +2430,10 @@ impl SessionManager {
         };
         #[cfg(desktop)]
         let webview_ready = locked.warm_pool.get(&key).is_some_and(|entry| {
-          entry.timezone_at_load == acc.timezone && entry.paint_ready && entry.input_ready
+          entry.timezone_at_load == acc.timezone
+            && entry.locale_at_load == acc.locale
+            && entry.paint_ready
+            && entry.input_ready
             && entry.input_ready_flag.load(Ordering::Acquire)
         });
         #[cfg(desktop)]
@@ -5776,6 +5780,7 @@ impl SessionManager {
     raw_alias: &str,
     raw_proxy_url: Option<&str>,
     raw_timezone: Option<&str>,
+    raw_locale: Option<&str>,
     raw_cookies: Option<&str>,
     raw_proxy_pool_id: Option<&str>,
     raw_proxy_pool_node_id: Option<&str>,
@@ -5810,6 +5815,7 @@ impl SessionManager {
       && proxy_url.is_some()
       && proxy_via_relay.unwrap_or(false);
     let timezone = platform::parse_account_timezone(raw_timezone.unwrap_or_default())?;
+    let locale = platform::parse_account_locale(raw_locale.unwrap_or_default())?;
     let mut proxy_raw = proxy_url.clone().unwrap_or_default();
 
     let cookie_raw_opt = raw_cookies
@@ -5890,6 +5896,7 @@ impl SessionManager {
           proxy_pool_node_id: clean_pool_node_id.clone(),
           proxy_session_nonce: None,
           timezone,
+          locale,
           avatar_url: None,
           quota_text: None,
           quota_percent: None,
@@ -6221,6 +6228,7 @@ impl SessionManager {
     raw_alias: &str,
     raw_proxy_url: Option<&str>,
     raw_timezone: Option<&str>,
+    raw_locale: Option<&str>,
     raw_proxy_pool_id: Option<&str>,
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
@@ -6232,6 +6240,7 @@ impl SessionManager {
     let alias = raw_alias.trim();
     if alias.is_empty()
       && raw_timezone.is_none()
+      && raw_locale.is_none()
       && raw_proxy_pool_id.is_none()
       && lightweight_chat.is_none()
       && keep_ready.is_none()
@@ -6244,6 +6253,7 @@ impl SessionManager {
       .transpose()
       .map_err(|e| redact_proxy_credentials_in_text(&e))?;
     let timezone_update = raw_timezone.map(platform::parse_account_timezone).transpose()?;
+    let locale_update = raw_locale.map(platform::parse_account_locale).transpose()?;
 
     let key = AccountKey {
       provider_id: provider_id.clone(),
@@ -6259,6 +6269,7 @@ impl SessionManager {
       updated,
       proxy_changed,
       timezone_changed,
+      locale_changed,
       lightweight_changed,
       keep_ready_changed,
       candidate_store,
@@ -6350,15 +6361,19 @@ impl SessionManager {
       if let Some(tz) = timezone_update {
         updated.timezone = tz;
       }
+      if let Some(loc) = locale_update {
+        updated.locale = loc;
+      }
       let proxy_changed = updated.proxy_url != prev_record.proxy_url
         || updated.proxy_via_relay != prev_record.proxy_via_relay
         || updated.proxy_pool_id != prev_record.proxy_pool_id
         || updated.proxy_pool_node_id != prev_record.proxy_pool_node_id;
       let timezone_changed = updated.timezone != prev_record.timezone;
+      let locale_changed = updated.locale != prev_record.locale;
       let lightweight_changed = updated.lightweight_chat != prev_record.lightweight_chat;
       let keep_ready_changed = updated.keep_ready != prev_record.keep_ready;
-      if (proxy_changed || timezone_changed) && !locked.conflicts.is_empty() {
-        return Err("请先处理 UUID 归属冲突后再修改代理或时区".to_string());
+      if (proxy_changed || timezone_changed || locale_changed) && !locked.conflicts.is_empty() {
+        return Err("请先处理 UUID 归属冲突后再修改代理、时区或语言".to_string());
       }
       if updated == prev_record {
         return Ok(Self::snapshot_from_locked(&locked));
@@ -6379,6 +6394,7 @@ impl SessionManager {
         updated,
         proxy_changed,
         timezone_changed,
+        locale_changed,
         lightweight_changed,
         keep_ready_changed,
         candidate_store,
@@ -6465,6 +6481,7 @@ impl SessionManager {
         cur.proxy_pool_id = updated.proxy_pool_id.clone();
         cur.proxy_pool_node_id = updated.proxy_pool_node_id.clone();
         cur.timezone = updated.timezone.clone();
+        cur.locale = updated.locale.clone();
         cur.lightweight_chat = updated.lightweight_chat;
         cur.keep_ready = updated.keep_ready;
         cur.keep_ready_updated_at_ms = updated.keep_ready_updated_at_ms;
@@ -6493,6 +6510,7 @@ impl SessionManager {
             cur.proxy_pool_id = prev_record.proxy_pool_id;
             cur.proxy_pool_node_id = prev_record.proxy_pool_node_id;
             cur.timezone = prev_record.timezone;
+            cur.locale = prev_record.locale;
             cur.lightweight_chat = prev_record.lightweight_chat;
             cur.keep_ready = prev_record.keep_ready;
             cur.keep_ready_updated_at_ms = prev_record.keep_ready_updated_at_ms;
@@ -6599,7 +6617,7 @@ impl SessionManager {
     }
 
     #[cfg(desktop)]
-    if (proxy_changed || timezone_changed || (lightweight_changed && !final_acc.lightweight_chat))
+    if (proxy_changed || timezone_changed || locale_changed || (lightweight_changed && !final_acc.lightweight_chat))
       && !Self::uses_native_direct_stage(&final_acc)
     {
       locked.prewarm_failed.remove(&key);

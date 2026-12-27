@@ -1674,6 +1674,68 @@ impl SessionManager {
       .map(|(snap, _)| snap)
   }
 
+  /// 同平台群聊并发防撞错峰：同一批次里第 2 个及之后的同平台账号按名次线性延迟，
+  /// 外加 0–1000ms 抖动；各名次区间严格不重叠且单调递增（rank 1 ∈ [1800, 2800]，
+  /// rank 2 ∈ [3600, 4600]，相邻名次间隔恒 ≥ 800ms）；跨平台第 1 个、API / CLI 外部成员
+  /// 与名次 0 均不延迟。
+  pub(super) fn compute_same_provider_stagger_ms(
+    provider_id: ProviderId,
+    same_provider_rank: usize,
+    jitter_ms: u64,
+  ) -> u64 {
+    if provider_id.is_external() || same_provider_rank == 0 {
+      return 0;
+    }
+    (same_provider_rank as u64) * 1800 + (jitter_ms % 1001)
+  }
+
+  /// 按当批次出现顺序为每个成员计算同平台名次与错峰毫秒数（外部成员与首个同平台为 0）。
+  pub(super) fn compute_batch_stagger_ms(keys: &[AccountKey]) -> Vec<u64> {
+    use rand::Rng;
+    let mut seen: HashMap<ProviderId, usize> = HashMap::new();
+    keys.iter()
+      .map(|key| {
+        let rank = seen.entry(key.provider_id.clone()).or_insert(0);
+        let jitter_ms = rand::thread_rng().gen_range(0..=1000u64);
+        let stagger = Self::compute_same_provider_stagger_ms(key.provider_id.clone(), *rank, jitter_ms);
+        *rank += 1;
+        stagger
+      })
+      .collect()
+  }
+
+  /// A2A 接力后续派单的错峰毫秒数：与首批派单共用同一同平台错峰规则（外部成员与首个同平台为 0）。
+  pub(super) fn compute_a2a_relay_stagger_ms(next_targets: &[AccountKey]) -> Vec<u64> {
+    Self::compute_batch_stagger_ms(next_targets)
+  }
+
+  /// 群聊与目标消息是否仍存在（被删群 / 消息已移除时为 false）。
+  fn group_message_exists_locked(locked: &InnerState, group_id: &str, msg_id: &str) -> bool {
+    locked
+      .store
+      .group_chats
+      .iter()
+      .any(|g| g.id == group_id && g.messages.iter().any(|m| m.id == msg_id))
+  }
+
+  /// 错峰等待结束后确认：群聊与目标消息仍存在，且该成员仍在群内；任一不满足则放弃本回合，
+  /// 不再发出任何请求。
+  pub(super) async fn group_member_turn_still_valid(
+    self: &Arc<Self>,
+    group_id: &str,
+    member_key: &AccountKey,
+    msg_id: &str,
+  ) -> bool {
+    let locked = self.inner.lock().await;
+    Self::group_message_exists_locked(&locked, group_id, msg_id)
+      && locked
+        .store
+        .group_chats
+        .iter()
+        .filter(|g| g.id == group_id)
+        .any(|g| g.members.iter().any(|m| m == member_key))
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn send_group_message_inner(
     self: &Arc<Self>,
@@ -1879,7 +1941,11 @@ impl SessionManager {
         GroupWorkflowMode::A2aRelay => {
           let initial_visited: Vec<AccountKey> =
             dispatch_jobs.iter().map(|(_, k, _, _, _)| k.clone()).collect();
-          for (order_idx, member_key, msg_id, _, _) in dispatch_jobs {
+          // 同平台成员错峰，必须在进入成员回合（占用并发信号量）之前完成等待。
+          let stagger_ms_list = Self::compute_batch_stagger_ms(&initial_visited);
+          for ((order_idx, member_key, msg_id, _, _), stagger_ms) in
+            dispatch_jobs.into_iter().zip(stagger_ms_list)
+          {
             let mgr = Arc::clone(self);
             let app_handle = app.clone();
             let gid = group_id.clone();
@@ -1887,9 +1953,13 @@ impl SessionManager {
             let raw_content = effective_raw_content.clone();
             let visited = initial_visited.clone();
             tauri::async_runtime::spawn(async move {
-              if order_idx > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis((order_idx as u64) * 40))
+              let delay_ms = (order_idx as u64) * 40 + stagger_ms;
+              if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms))
                   .await;
+              }
+              if stagger_ms > 0 && !mgr.group_member_turn_still_valid(&gid, &member_key, &msg_id).await {
+                return;
               }
               mgr
                 .run_group_a2a_chain(
@@ -1907,16 +1977,25 @@ impl SessionManager {
           }
         }
         _ => {
-          for (order_idx, member_key, msg_id, stage_label, auto_ch) in dispatch_jobs {
+          // 同平台成员错峰，必须在进入成员回合（占用并发信号量）之前完成等待。
+          let stagger_ms_list =
+            Self::compute_batch_stagger_ms(&dispatch_jobs.iter().map(|(_, k, _, _, _)| k.clone()).collect::<Vec<_>>());
+          for ((order_idx, member_key, msg_id, stage_label, auto_ch), stagger_ms) in
+            dispatch_jobs.into_iter().zip(stagger_ms_list)
+          {
             let mgr = Arc::clone(self);
             let app_handle = app.clone();
             let gid = group_id.clone();
             let uid = user_msg_id.clone();
             let raw_content = effective_raw_content.clone();
             tauri::async_runtime::spawn(async move {
-              if order_idx > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis((order_idx as u64) * 40))
+              let delay_ms = (order_idx as u64) * 40 + stagger_ms;
+              if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms))
                   .await;
+              }
+              if stagger_ms > 0 && !mgr.group_member_turn_still_valid(&gid, &member_key, &msg_id).await {
+                return;
               }
               let _ = mgr
                 .run_group_member_turn_with_failover(
@@ -4136,6 +4215,16 @@ impl SessionManager {
         let locked = mgr.inner.lock().await;
         locked.app_data_dir.clone()
       };
+      // 账号显式设置 locale 时，Cue 实时监听的 WS 握手与 RPC 对齐 Accept-Language / locale。
+      let account_locale = {
+        let locked = mgr.inner.lock().await;
+        locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id.is_cue() && a.uuid == cue_uuid)
+          .and_then(|a| a.locale.clone())
+      };
 
       'outer: loop {
         if *cancel_rx.borrow() {
@@ -4153,15 +4242,19 @@ impl SessionManager {
         let p_tz = timezone.clone();
         let p_th = current_thread_url.clone();
         let p_id = current_last_id.clone();
+        let p_loc = account_locale.clone();
         let listener_handle = tauri::async_runtime::spawn(async move {
-          crate::protocol_cue::run_cue_session_listener(
-            p_px.as_ref(),
-            &p_ck,
-            p_tz.as_deref(),
-            p_th.as_deref(),
-            p_id.as_deref(),
-            run_cancel_rx,
-            ev_tx,
+          crate::protocol_client::with_account_locale(
+            p_loc,
+            crate::protocol_cue::run_cue_session_listener(
+              p_px.as_ref(),
+              &p_ck,
+              p_tz.as_deref(),
+              p_th.as_deref(),
+              p_id.as_deref(),
+              run_cancel_rx,
+              ev_tx,
+            ),
           )
           .await
         });
@@ -5066,8 +5159,14 @@ impl SessionManager {
     hop_depth: u8,
   ) -> Option<String> {
     let started = std::time::Instant::now();
-    let res = self
-      .run_group_member_turn_inner(
+    // 账号显式设置 locale 时，本群聊成员回合的原生协议请求对齐 Accept-Language。
+    let locale = {
+      let locked = self.inner.lock().await;
+      Self::find_group_member_account_locked(&locked, member_key).and_then(|acc| acc.locale.clone())
+    };
+    let res = crate::protocol_client::with_account_locale(
+      locale,
+      self.run_group_member_turn_inner(
         app,
         group_id,
         member_key,
@@ -5079,8 +5178,9 @@ impl SessionManager {
         attachment,
         hop_depth,
         true,
-      )
-      .await;
+      ),
+    )
+    .await;
     self
       .record_usage_sample(
         app,
@@ -6797,21 +6897,37 @@ impl SessionManager {
 
     if let Some((snap, spawned, next_hop)) = next_hops {
       self.emit_snapshot(&app, &snap);
-      for (target_key, new_msg_id, relay_prompt, next_visited) in spawned {
+      // A2A 接力派单同样按同平台错峰，且在进入成员回合（占用并发信号量）之前完成等待。
+      let stagger_ms_list =
+        Self::compute_a2a_relay_stagger_ms(&spawned.iter().map(|(k, _, _, _)| k.clone()).collect::<Vec<_>>());
+      for ((target_key, new_msg_id, relay_prompt, next_visited), stagger_ms) in
+        spawned.into_iter().zip(stagger_ms_list)
+      {
         let mgr = Arc::clone(&self);
         let app_h = app.clone();
         let gid = group_id.clone();
         let uid = user_msg_id.clone();
-        tauri::async_runtime::spawn(mgr.run_group_a2a_chain(
-          app_h,
-          gid,
-          target_key,
-          new_msg_id,
-          uid,
-          relay_prompt,
-          next_hop,
-          next_visited,
-        ));
+        let check_key = target_key.clone();
+        tauri::async_runtime::spawn(async move {
+          if stagger_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(stagger_ms)).await;
+            if !mgr.group_member_turn_still_valid(&gid, &check_key, &new_msg_id).await {
+              return;
+            }
+          }
+          mgr
+            .run_group_a2a_chain(
+              app_h,
+              gid,
+              target_key,
+              new_msg_id,
+              uid,
+              relay_prompt,
+              next_hop,
+              next_visited,
+            )
+            .await;
+        });
       }
     }
     })
@@ -6979,13 +7095,26 @@ impl SessionManager {
 
       self.emit_snapshot(&app, &worker_jobs.0);
 
-      let worker_futs = worker_jobs.1.into_iter().map(|(wk, wslot, _walias, wdisplay, wmid, winst)| {
+      // 同平台 worker 错峰，必须在进入成员回合（占用并发信号量）之前完成等待。
+      let stagger_ms_list =
+        Self::compute_batch_stagger_ms(&worker_jobs.1.iter().map(|(wk, _, _, _, _, _)| wk.clone()).collect::<Vec<_>>());
+      let worker_futs = worker_jobs
+        .1
+        .into_iter()
+        .zip(stagger_ms_list)
+        .map(|((wk, wslot, _walias, wdisplay, wmid, winst), stagger_ms)| {
         let mgr_w = Arc::clone(&self);
         let app_w = app.clone();
         let gid_w = group_id.clone();
         let uid_w = user_msg_id.clone();
         let goal_w = raw_user_content.clone();
         async move {
+          if stagger_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(stagger_ms)).await;
+            if !mgr_w.group_member_turn_still_valid(&gid_w, &wk, &wmid).await {
+              return (wslot, wdisplay, Err("群聊已删除、消息已移除或成员已被移出群聊，已取消本成员执行".to_string()));
+            }
+          }
           let res_opt = mgr_w
             .run_group_member_turn_with_failover(
               &app_w,
@@ -7433,5 +7562,246 @@ mod group_security_tests {
       assert!(SessionManager::reject_media_cache_symlink(&dir.join("missing.bin")).is_ok());
     }
     let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn same_provider_stagger_follows_rank_and_skips_external() {
+    let compute_same_provider_stagger_ms =
+      |provider_id, rank, jitter| SessionManager::compute_same_provider_stagger_ms(provider_id, rank, jitter);
+    // 同平台首个、外部 API / CLI 成员永不延迟。
+    assert_eq!(compute_same_provider_stagger_ms(ProviderId::muse(), 0, 1000), 0);
+    assert_eq!(compute_same_provider_stagger_ms(ProviderId::api(), 1, 1000), 0);
+    assert_eq!(compute_same_provider_stagger_ms(ProviderId::cli(), 3, 1000), 0);
+    // 各名次区间严格不重叠且单调递增：rank1 ∈ [1800, 2800]，rank2 ∈ [3600, 4600]，rank3 ∈ [5400, 6400]。
+    assert_eq!(compute_same_provider_stagger_ms(ProviderId::muse(), 1, 0), 1800);
+    assert_eq!(compute_same_provider_stagger_ms(ProviderId::muse(), 1, 1000), 2800);
+    assert_eq!(compute_same_provider_stagger_ms(ProviderId::hark(), 2, 0), 3600);
+    assert_eq!(compute_same_provider_stagger_ms(ProviderId::hark(), 2, 1000), 4600);
+    assert_eq!(compute_same_provider_stagger_ms(ProviderId::muse(), 3, 0), 5400);
+    assert_eq!(compute_same_provider_stagger_ms(ProviderId::muse(), 3, 1000), 6400);
+    // 抖动超过 1000ms 时按 1001 取模，不会越过下一档。
+    assert_eq!(compute_same_provider_stagger_ms(ProviderId::muse(), 1, 1001), 1800);
+    assert_eq!(compute_same_provider_stagger_ms(ProviderId::muse(), 1, 1500), 2299);
+    // 任意抖动下，相邻名次的区间间隔恒 >= 800ms 且严格单调递增。
+    for rank in 1..8usize {
+      for jitter in [0u64, 1, 500, 999, 1000, 1001, 1500, 5000, u64::MAX] {
+        let cur = compute_same_provider_stagger_ms(ProviderId::muse(), rank, jitter);
+        let next_min = compute_same_provider_stagger_ms(ProviderId::muse(), rank + 1, 0);
+        let prev_max = compute_same_provider_stagger_ms(ProviderId::muse(), rank - 1, 1000);
+        // 抖动部分恒在 [0, 1000]，因此第 rank 档整体落在 [rank*1800, rank*1800+1000]。
+        assert!(
+          (0..=1000).contains(&(cur - (rank as u64) * 1800)),
+          "rank {rank} jitter {jitter}: {cur}"
+        );
+        assert!(next_min >= cur + 800, "rank {rank} jitter {jitter}: {cur} -> {next_min}");
+        if rank >= 2 {
+          assert!(cur >= prev_max + 800, "rank {rank} jitter {jitter}: {prev_max} -> {cur}");
+        }
+      }
+    }
+  }
+
+  fn stagger_test_key(provider: &str, id: &str) -> AccountKey {
+    AccountKey {
+      provider_id: ProviderId::parse(provider).expect("valid provider"),
+      uuid: id.to_string(),
+    }
+  }
+
+  #[test]
+  fn batch_stagger_counts_rank_per_provider_in_dispatch_order() {
+    let keys = [
+      stagger_test_key("muse", "00000000-0000-4000-8000-000000000001"),
+      stagger_test_key("hark", "00000000-0000-4000-8000-000000000002"),
+      stagger_test_key("muse", "00000000-0000-4000-8000-000000000003"),
+      stagger_test_key("api", "00000000-0000-4000-8000-000000000004"),
+      stagger_test_key("muse", "00000000-0000-4000-8000-000000000005"),
+      stagger_test_key("hark", "00000000-0000-4000-8000-000000000006"),
+    ];
+    for _ in 0..25 {
+      let stagger = SessionManager::compute_batch_stagger_ms(&keys);
+      assert_eq!(stagger.len(), 6);
+      assert_eq!(stagger[0], 0, "first muse never staggers");
+      assert_eq!(stagger[1], 0, "first hark never staggers");
+      assert_eq!(stagger[3], 0, "external members never stagger");
+      assert!((1800..=2800).contains(&stagger[2]), "2nd muse out of range: {}", stagger[2]);
+      assert!((3600..=4600).contains(&stagger[4]), "3rd muse out of range: {}", stagger[4]);
+      assert!((1800..=2800).contains(&stagger[5]), "2nd hark out of range: {}", stagger[5]);
+    }
+    assert!(SessionManager::compute_batch_stagger_ms(&[]).is_empty());
+    assert_eq!(SessionManager::compute_batch_stagger_ms(&keys[..1]), vec![0u64]);
+  }
+
+  #[test]
+  fn a2a_relay_followup_dispatch_uses_same_provider_stagger() {
+    // A2A 接力后续派单：同一跳里同平台第 2 个及之后的成员按名次错峰，外部成员与首个为 0。
+    let next_targets = [
+      stagger_test_key("hark", "00000000-0000-4000-8000-000000000011"),
+      stagger_test_key("muse", "00000000-0000-4000-8000-000000000012"),
+      stagger_test_key("hark", "00000000-0000-4000-8000-000000000013"),
+      stagger_test_key("cli", "00000000-0000-4000-8000-000000000014"),
+      stagger_test_key("hark", "00000000-0000-4000-8000-000000000015"),
+    ];
+    for _ in 0..25 {
+      let delays = SessionManager::compute_a2a_relay_stagger_ms(&next_targets);
+      assert_eq!(delays.len(), 5);
+      assert_eq!(delays[0], 0);
+      assert_eq!(delays[1], 0);
+      assert_eq!(delays[3], 0, "external relay target never staggers");
+      assert!((1800..=2800).contains(&delays[2]), "2nd hark: {}", delays[2]);
+      assert!((3600..=4600).contains(&delays[4]), "3rd hark: {}", delays[4]);
+      assert!(delays[4] >= delays[2] + 800, "adjacent ranks must keep >= 800ms gap");
+    }
+    assert!(SessionManager::compute_a2a_relay_stagger_ms(&[]).is_empty());
+  }
+
+  #[tokio::test]
+  async fn stagger_wakeup_aborts_when_member_is_removed_from_group_or_message_gone() {
+    let temp_dir = std::env::temp_dir().join(format!(
+      "mm-stagger-abort-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let store_path = temp_dir.join("accounts.json");
+    let k1 = stagger_test_key("muse", "00000000-0000-4000-8000-000000000021");
+    let k2 = stagger_test_key("hark", "00000000-0000-4000-8000-000000000022");
+    let k3 = stagger_test_key("muse", "00000000-0000-4000-8000-000000000023");
+    let initial = AccountsStoreFile {
+      version: crate::storage::STORE_VERSION,
+      accounts: vec![
+        crate::storage::AccountRecord {
+          provider_id: k1.provider_id.clone(),
+          uuid: k1.uuid.clone(),
+          alias: "A".to_string(),
+          agent_name: None,
+          created_at_ms: 1,
+          auto_alias: false,
+          proxy_url: None,
+          proxy_via_relay: false,
+          proxy_pool_id: None,
+          proxy_pool_node_id: None,
+          proxy_session_nonce: None,
+          timezone: None,
+          locale: None,
+          avatar_url: None,
+          quota_text: None,
+          quota_percent: None,
+          quota_detail: None,
+          auth_state: crate::storage::AuthState::Authenticated,
+          auth_updated_at_ms: 1,
+          cookie_expires_at_ms: None,
+          cookie_session_only: false,
+          lightweight_chat: true,
+          keep_ready: false,
+          keep_ready_updated_at_ms: None,
+          cue_agents: Vec::new(),
+          active_cue_agent_uid: None,
+        },
+        crate::storage::AccountRecord {
+          provider_id: k2.provider_id.clone(),
+          uuid: k2.uuid.clone(),
+          alias: "B".to_string(),
+          agent_name: None,
+          created_at_ms: 1,
+          auto_alias: false,
+          proxy_url: None,
+          proxy_via_relay: false,
+          proxy_pool_id: None,
+          proxy_pool_node_id: None,
+          proxy_session_nonce: None,
+          timezone: None,
+          locale: None,
+          avatar_url: None,
+          quota_text: None,
+          quota_percent: None,
+          quota_detail: None,
+          auth_state: crate::storage::AuthState::Authenticated,
+          auth_updated_at_ms: 1,
+          cookie_expires_at_ms: None,
+          cookie_session_only: false,
+          lightweight_chat: true,
+          keep_ready: false,
+          keep_ready_updated_at_ms: None,
+          cue_agents: Vec::new(),
+          active_cue_agent_uid: None,
+        },
+      ],
+      last_committed: None,
+      pending_cleanup: Vec::new(),
+      pending_login_clear: Vec::new(),
+      group_chats: vec![GroupChatRecord {
+        id: "g-stagger".to_string(),
+        name: "错峰测试群".to_string(),
+        members: vec![k1.clone(), k2.clone()],
+        created_at_ms: 1,
+        messages: vec![GroupChatMessage {
+          id: "m-1".to_string(),
+          role: "assistant".to_string(),
+          sender: Some(k2.clone()),
+          sender_name: "B".to_string(),
+          content: String::new(),
+          created_at_ms: 1,
+          status: GroupReplyStatus::Queued,
+          targets: Vec::new(),
+          error: None,
+          stage_label: None,
+          hop_depth: 0,
+          auto_routed_channel: None,
+          media: Vec::new(),
+          pending_approval: None,
+          remote_id: None,
+          note_actions: Vec::new(),
+        }],
+        shared_context: String::new(),
+        shared_skills: vec![],
+        member_roles: vec![],
+        workflow_mode: GroupWorkflowMode::Parallel,
+        max_relay_hops: 2,
+        commander: None,
+        thread_bindings: vec![],
+      }]
+      .into(),
+      external_agents: Vec::new(),
+      cue_direct_chats: Default::default(),
+      proxy_pools: Vec::new(),
+      custom_providers: Vec::new(),
+      prompt_templates: Vec::new(),
+      notes: Vec::new(),
+      scheduled_tasks: Vec::new(),
+      usage_metrics: Vec::new(),
+      settings: AppSettings::default(),
+    };
+    crate::storage::save_store_atomic(&store_path, &initial).unwrap();
+
+    let mgr = Arc::new(SessionManager::new(temp_dir.clone()));
+    // 群、消息、成员都在：允许继续。
+    assert!(mgr.group_member_turn_still_valid("g-stagger", &k2, "m-1").await);
+    // 等待期间成员被移出群聊：直接中止，不发请求。
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.group_chats[0].members.retain(|m| m != &k2);
+    }
+    assert!(!mgr.group_member_turn_still_valid("g-stagger", &k2, "m-1").await);
+    // 从未入群的成员：中止。
+    assert!(!mgr.group_member_turn_still_valid("g-stagger", &k3, "m-1").await);
+    // 成员重新入群后恢复；消息被移除时仍然中止。
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.group_chats[0].members.push(k2.clone());
+    }
+    assert!(mgr.group_member_turn_still_valid("g-stagger", &k2, "m-1").await);
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.group_chats[0].messages.clear();
+    }
+    assert!(!mgr.group_member_turn_still_valid("g-stagger", &k2, "m-1").await);
+    // 群被删除：中止。
+    assert!(!mgr.group_member_turn_still_valid("g-missing", &k2, "m-1").await);
+    drop(mgr);
+    let _ = std::fs::remove_dir_all(&temp_dir);
   }
 }

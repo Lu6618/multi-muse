@@ -2648,6 +2648,7 @@ mod tests {
         proxy_pool_node_id: None,
         proxy_session_nonce: None,
         timezone: Some("America/New_York".to_string()),
+        locale: None,
         avatar_url: None,
         quota_text: None,
         quota_percent: None,
