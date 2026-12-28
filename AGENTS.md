@@ -6,7 +6,7 @@
 
 multi-muse 是基于 Tauri 2 + 原生 TypeScript/Vite 的跨平台（macOS / Windows / Android / iOS）多 AI 账号隔离工作台：每个账号独立 WebView profile，叠加原生协议直连（Muse / Hark / Cue / 小豆 / Dot）、多智能体群聊、代理池（Mihomo 主 + Xray 辅）、零知识同步、内置浏览器 + Chrome MV3 扩展、IM 渠道、定时任务与插件化主题体系（桌面端为 **Alma 极简工作台 UI**：单统一可折叠侧栏 + `42px` 面包屑顶栏 + 去气泡编辑风对话流 + 居中悬浮圆角输入台 + 双栏可搜索设置页；内置主题 `default`（Alma 极简石墨）/ `alma-soft-dark`（Alma 柔和深灰）、复古示例 `retro-platinum` / `retro-instrument` 与 `<dataDir>/themes/` 本地热重载插件，规范见 [`docs/theme-plugin-spec.md`](docs/theme-plugin-spec.md)）。
 
-桌面应用 productName 为 **multi-muse**，identifier 为 `com.zzzzes.multimuse`，macOS / Windows / Linux 应用数据目录统一使用 `com.zzzzes.multimuse`，本地 Browser Bridge 默认端口为 `17895`（旧版 AgentMe 为 `17865`），可与运行中的 `/Applications/AgentMe.app` 安全并行双开。Android 原生插件内部 Kotlin 包名仍保留 `com.yangxule1707.accountmanager`（与 App identifier 独立，保障插件注册与共存安装）。面向用户界面与品牌标识统一为 **multi-muse**，版本以 `package.json` 为准（当前 2.2.0，Apache-2.0）。完整架构见 [`docs/architecture.md`](docs/architecture.md)。
+桌面应用 productName 为 **multi-muse**，identifier 为 `com.zzzzes.multimuse`，macOS / Windows / Linux 应用数据目录统一使用 `com.zzzzes.multimuse`，本地 Browser Bridge 默认端口为 `17895`（旧版 AgentMe 为 `17865`），可与运行中的 `/Applications/AgentMe.app` 安全并行双开。Android 原生插件内部 Kotlin 包名仍保留 `com.yangxule1707.accountmanager`（与 App identifier 独立，保障插件注册与共存安装）。面向用户界面与品牌标识统一为 **multi-muse**，版本以 `package.json` 为准（当前 2.3.0，Apache-2.0）。完整架构见 [`docs/architecture.md`](docs/architecture.md)。
 
 ## 目录地图
 
