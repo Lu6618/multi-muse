@@ -22,6 +22,7 @@ import type {
   SubscriptionNode,
   SyncImportSummary,
 } from "../types";
+import type { MatrixFilter } from "../utils/matrixConsole";
 
 export type AccountDraft = {
   draft: string;
@@ -304,6 +305,20 @@ export type ModalMode =
     }
   | { kind: "update" }
   | { kind: "research" }
+  | {
+      kind: "matrix";
+      filter?: MatrixFilter;
+      query?: string;
+      scanning?: boolean;
+      scanningKey?: string | null;
+      scanningDone?: number;
+      scanningTotal?: number;
+      aligning?: boolean;
+      aligningDone?: number;
+      aligningTotal?: number;
+      error?: string | null;
+      lastAction?: string | null;
+    }
   | { kind: "cue-auth"; providerId?: ProviderId; uuid: string }
   | {
       kind: "custom-provider";

@@ -234,6 +234,57 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
   const bannerMsg =
     importMode === "clash" && clashError ? { ok: false, text: clashError } : subMessage;
 
+  const relayCfg = state.settings?.relayProxy;
+  const relayEnabled = Boolean(relayCfg?.enabled);
+  let relaySummary = t("未启用（各池直连）");
+  if (relayEnabled) {
+    const rp = relayCfg?.poolId ? pools.find((p) => p.id === relayCfg.poolId) : undefined;
+    if (rp) {
+      const rn = relayCfg?.nodeId ? resolvePoolNodeDisplayName(rp, relayCfg.nodeId) : null;
+      relaySummary = `${rp.name}${rn ? ` · ${rn}` : ` · ${t("自动选线")}`}`;
+    } else if (relayCfg?.manualUrl) {
+      relaySummary = sanitizeProxyDisplay(relayCfg.manualUrl);
+    } else {
+      relaySummary = t("已启用");
+    }
+  }
+  const topologyHtml =
+    mobile || pools.length === 0
+      ? ""
+      : `
+        <div class="pool-topo" id="pools-topology">
+          <div class="pool-topo-head">
+            <span class="pool-topo-title">${tHtml("线路拓扑")}</span>
+            <span class="pool-topo-sub">${tHtml("全局前置 → 代理池（故障转移 / IPv6 开关）→ 绑定账号")}</span>
+          </div>
+          <div class="pool-topo-flow">
+            <div class="pool-topo-node relay ${relayEnabled ? "is-on" : "is-off"}">
+              <span class="pool-topo-kicker">GLOBAL ENTRY</span>
+              <strong class="pool-topo-name">${tHtml("全局前置线路")}</strong>
+              <small class="pool-topo-meta">${escapeHtml(relaySummary)}</small>
+            </div>
+            <div class="pool-topo-link" aria-hidden="true"><span></span></div>
+            <div class="pool-topo-pools">
+              ${filteredPools
+                .map((pool) => {
+                  const bound = boundCountByPool.get(pool.id) ?? [];
+                  const subCount = (pool.subscriptionNodes ?? []).filter((n) => n.enabled && !n.unsupported).length;
+                  const totalNodes = pool.proxies.length + subCount;
+                  const failoverCount = (state.activeRoutes ?? []).filter((r) => r.poolId === pool.id && r.failoverActive).length;
+                  return `
+                    <button class="pool-topo-node pool ${pool.ipv6Enabled ? "is-v6" : ""}" data-topo-open-pool="${escapeHtml(pool.id)}" type="button" title="${tHtml("编辑代理池")}">
+                      <span class="pool-topo-kicker">POOL · ${totalNodes} ${tHtml("节点")}</span>
+                      <strong class="pool-topo-name">${escapeHtml(pool.name)}</strong>
+                      <small class="pool-topo-meta">${pool.ipv6Enabled ? tHtml("IPv6 开") : tHtml("IPv6 关")} · ${tHtml("{0} 账号", bound.length)}${failoverCount > 0 ? ` · ${tHtml("容灾 {0}", failoverCount)}` : ""}${pool.dynamicRotating ? tHtml(" · 动态轮换") : ""}</small>
+                      <span class="pool-topo-accounts">${bound.slice(0, 4).map((a) => `<i title="${escapeHtml(sidebarAccountName(a))}">${escapeHtml(Array.from(sidebarAccountName(a))[0]?.toUpperCase() ?? "?")}</i>`).join("")}${bound.length > 4 ? `<i>+${bound.length - 4}</i>` : ""}</span>
+                    </button>`;
+                })
+                .join("")}
+            </div>
+          </div>
+        </div>
+      `;
+
   return `
     <div class="wx-pools-col alma-sb-pools">
       <div class="alma-sb-section-head wx-pools-head-card">
@@ -242,6 +293,7 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
         <button id="proxy-pool-btn" class="wx-pool-icon-btn alma-sb-section-action" title="${tHtml("高级管理与前置线路")}" type="button">${ICON_SETTINGS}</button>
       </div>
 
+      ${topologyHtml}
       ${mobile ? `<div class="wx-pools-hint">${tHtml("手机可使用手动代理或直连。")}</div>` : `
       <div class="wx-clash-import-card">
         <div class="wx-clash-tabs" role="tablist">

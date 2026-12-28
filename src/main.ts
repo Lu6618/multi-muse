@@ -90,6 +90,8 @@ import {
 import { renderGroupsPanel } from "./views/groupsPanel";
 import { renderPoolsPanel, routeStatusText } from "./views/poolsPanel";
 import { renderAccountSettingsDrawerHtml } from "./views/accountSettingsDrawer";
+import { renderMatrixConsoleHtml, matrixScrollTopFromDom } from "./views/matrixConsole";
+import { buildMatrixRows, summarizeMatrixRows, type MatrixFilter } from "./utils/matrixConsole";
 import {
   accountExitCapsule,
   accountProxyMode,
@@ -2932,6 +2934,7 @@ function renderDesktopSidebar(state: ManagerSnapshot): string {
           : t("搜索代理池、账号或节点...");
   const pills = buildAlmaPlatformFilterOptions(state);
   const bodyHtml = renderDesktopSidebarBody(state);
+  const matrixSummary = summarizeMatrixRows(buildMatrixRows(state));
   return renderAlmaSidebar({
     state,
     platform: state.platform,
@@ -2962,6 +2965,7 @@ function renderDesktopSidebar(state: ManagerSnapshot): string {
     themePlugins: installedThemePlugins,
     activeThemePluginId: activeThemePlugin.id,
     themePluginName: themePluginLabel(),
+    matrixRiskCount: matrixSummary.risk + matrixSummary.offline,
   });
 }
 
@@ -3470,7 +3474,18 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
         </div>
       `;
 
-  return `<div class="wx-chat-list alma-sb-list">${sectionHtml(t("需关注"), "is-attention", attentionEntries)}${sectionHtml(t("置顶"), "is-pinned", pinnedEntries)}${sectionHtml(t("账号与工作台"), "is-rest", restEntries)}${hitsHtml}</div>`;
+  const matrixSummary = summarizeMatrixRows(buildMatrixRows(state));
+  const matrixStripHtml = q
+    ? ""
+    : `<button id="alma-matrix-strip" class="alma-matrix-strip ${matrixSummary.needingAttention > 0 || matrixSummary.sameExitAccounts > 0 ? "is-alert" : "is-ok"}" type="button" title="${tHtml("打开账号矩阵总览")}">
+        <span class="alma-matrix-strip-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="7" rx="3.5"/><rect x="3" y="14" width="7" height="7" rx="3.5"/><path d="M14.5 14.5h6v6h-6z"/><circle cx="6.5" cy="6.5" r="0.9" fill="currentColor" stroke="none"/></svg></span>
+        <span class="alma-matrix-strip-body">
+          <span class="alma-matrix-strip-title">${tHtml("账号矩阵运营台")}</span>
+          <span class="alma-matrix-strip-sub">${tHtml("{0} 账号 · {1} 正常 · {2} 需处理", matrixSummary.total, matrixSummary.ok, matrixSummary.risk + matrixSummary.offline)}</span>
+        </span>
+        <span class="alma-matrix-strip-pill">${matrixSummary.needingAttention > 0 || matrixSummary.sameExitAccounts > 0 ? tHtml("待治理 {0}", Math.max(matrixSummary.needingAttention, matrixSummary.sameExitAccounts)) : tHtml("全部就绪")}</span>
+      </button>`;
+  return `${matrixStripHtml}<div class="wx-chat-list alma-sb-list">${sectionHtml(t("需关注"), "is-attention", attentionEntries)}${sectionHtml(t("置顶"), "is-pinned", pinnedEntries)}${sectionHtml(t("账号与工作台"), "is-rest", restEntries)}${hitsHtml}</div>`;
 }
 
 function renderDesktopGroupsTab(state: ManagerSnapshot, query: string): string {
@@ -6173,6 +6188,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         ${renderNativeDirectStageCard(state, accProvider, acc, true)}
       </div>
     `;
+  }
+  if (modal.kind === "matrix") {
+    return renderMatrixConsoleHtml(state, modal, modalOverlayClass());
   }
   if (modal.kind === "research") {
     const rows: Array<[string, string, string]> = [
@@ -9626,6 +9644,7 @@ const PRESERVED_INPUT_IDS = new Set([
   "modal-im-qq-secret-input",
   "modal-group-name-input",
   "modal-group-context-input",
+  "matrix-search-input",
   "modal-skill-name-input",
   "modal-skill-desc-input",
   "modal-skill-content-input",
@@ -9995,6 +10014,130 @@ async function saveRenameAccountDrawer(
 
 function statePlatformFallback(): ManagerSnapshot["platform"] {
   return snapshot?.platform ?? "macos";
+}
+
+function restoreMatrixScroll(scrollTop: number): void {
+  if (typeof requestAnimationFrame === "undefined") return;
+  requestAnimationFrame(() => {
+    const el = document.querySelector<HTMLElement>("[data-matrix-scroll]");
+    if (el) el.scrollTop = scrollTop;
+  });
+}
+
+async function matrixScanAccounts(
+  cur: Extract<ModalMode, { kind: "matrix" }>,
+  keys: Array<{ providerId: string; uuid: string }>
+): Promise<void> {
+  if (cur.scanning || cur.aligning || keys.length === 0) return;
+  cur.scanning = true;
+  cur.scanningDone = 0;
+  cur.scanningTotal = keys.length;
+  cur.scanningKey = null;
+  cur.error = null;
+  cur.lastAction = null;
+  const scrollTop = matrixScrollTopFromDom();
+  render();
+  restoreMatrixScroll(scrollTop);
+  const errors: string[] = [];
+  for (const target of keys) {
+    if (modal !== cur) return;
+    cur.scanningKey = `${target.providerId}:${target.uuid}`;
+    render();
+    restoreMatrixScroll(scrollTop);
+    try {
+      const res = await invoke<AccountEnvironmentResponse>("detect_account_environment", {
+        providerId: target.providerId,
+        uuid: target.uuid,
+      });
+      snapshot = res.snapshot;
+      syncViewModeFromSnapshot(snapshot);
+    } catch (err) {
+      const label =
+        snapshot?.accounts.find(
+          (a) => a.providerId === target.providerId && a.uuid === target.uuid
+        )?.alias ?? target.uuid.slice(0, 8);
+      errors.push(`${label}: ${redactProxyCredentialsInText(String(err))}`);
+    }
+    cur.scanningDone = (cur.scanningDone ?? 0) + 1;
+    if (modal === cur) {
+      render();
+      restoreMatrixScroll(scrollTop);
+    }
+  }
+  if (modal !== cur) return;
+  cur.scanningKey = null;
+  cur.scanning = false;
+  cur.error = errors.length ? errors.join("\n") : null;
+  const scannedSummary = snapshot ? summarizeMatrixRows(buildMatrixRows(snapshot)) : null;
+  cur.lastAction = scannedSummary
+    ? t(
+        "体检完成：{0} 个账号，{1} 个正常，{2} 个需处理",
+        keys.length,
+        scannedSummary.ok,
+        scannedSummary.risk + scannedSummary.offline + scannedSummary.watch
+      )
+    : t("体检完成：{0} 个账号", keys.length);
+  render();
+  restoreMatrixScroll(scrollTop);
+}
+
+async function matrixAlignAccounts(
+  cur: Extract<ModalMode, { kind: "matrix" }>,
+  keys: Array<{ providerId: string; uuid: string }> | null
+): Promise<void> {
+  if (cur.scanning || cur.aligning || !snapshot) return;
+  const rows = buildMatrixRows(snapshot);
+  const wanted = keys ? new Set(keys.map((k) => `${k.providerId}:${k.uuid}`)) : null;
+  const targets = rows
+    .filter((r) =>
+      wanted ? wanted.has(r.key) : r.risks.some((risk) => risk.fix === "align")
+    )
+    .map((r) => ({ providerId: r.providerId, uuid: r.uuid }));
+  if (targets.length === 0) {
+    cur.lastAction = t("没有需要对齐时区/语言的账号");
+    render();
+    return;
+  }
+  cur.aligning = true;
+  cur.aligningDone = 0;
+  cur.aligningTotal = targets.length;
+  cur.error = null;
+  cur.lastAction = null;
+  const scrollTop = matrixScrollTopFromDom();
+  render();
+  restoreMatrixScroll(scrollTop);
+  const errors: string[] = [];
+  let aligned = 0;
+  for (const target of targets) {
+    if (modal !== cur) return;
+    try {
+      const nextState = await invoke<ManagerSnapshot>("apply_account_environment_alignment", {
+        providerId: target.providerId,
+        uuid: target.uuid,
+      });
+      snapshot = nextState;
+      syncViewModeFromSnapshot(snapshot);
+      aligned += 1;
+    } catch (err) {
+      errors.push(redactProxyCredentialsInText(String(err)));
+    }
+    cur.aligningDone = (cur.aligningDone ?? 0) + 1;
+    if (modal === cur) {
+      render();
+      restoreMatrixScroll(scrollTop);
+    }
+  }
+  if (modal !== cur) return;
+  cur.aligning = false;
+  cur.error = errors.length ? errors.join("\n") : null;
+  cur.lastAction = t("已对齐 {0} 个账号的时区与语言", aligned);
+  render();
+  restoreMatrixScroll(scrollTop);
+}
+
+function openMatrixConsole(): Promise<void> {
+  if (modal.kind !== "none") return Promise.resolve();
+  return setModal({ kind: "matrix", filter: "all", query: "" });
 }
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
@@ -13917,6 +14060,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       void openProxyPoolModal(pid);
     });
   });
+  document.querySelectorAll<HTMLElement>("[data-topo-open-pool]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pid = btn.dataset.topoOpenPool;
+      if (pid) void openProxyPoolModal(pid);
+    });
+  });
 
   if (modal.kind === "proxy-pool") {
     document.querySelector<HTMLInputElement>("#relay-enabled-checkbox")?.addEventListener("change", (ev) => {
@@ -16389,6 +16538,99 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       await setModal(buildRenameModalDraft(acc));
     });
   });
+
+  // ---- 账号矩阵运营台 ----
+  document.querySelector("#alma-matrix-btn")?.addEventListener("click", () => {
+    void openMatrixConsole();
+  });
+  document.querySelector("#alma-matrix-strip")?.addEventListener("click", () => {
+    void openMatrixConsole();
+  });
+  if (modal.kind === "matrix") {
+    const matrixModal = modal;
+    document.querySelector("#matrix-close-btn")?.addEventListener("click", async () => {
+      if (modal !== matrixModal) return;
+      await setModal({ kind: "none" });
+    });
+    document.querySelectorAll<HTMLElement>("[data-matrix-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (modal !== matrixModal || modal.scanning || modal.aligning) return;
+        const next = btn.dataset.matrixFilter as MatrixFilter | undefined;
+        if (!next) return;
+        modal.filter = next;
+        modal.error = null;
+        const scrollTop = matrixScrollTopFromDom();
+        render();
+        restoreMatrixScroll(scrollTop);
+      });
+    });
+    document.querySelector<HTMLInputElement>("#matrix-search-input")?.addEventListener("input", (ev) => {
+      if (modal !== matrixModal) return;
+      matrixModal.query = (ev.currentTarget as HTMLInputElement).value;
+      const scrollTop = matrixScrollTopFromDom();
+      render();
+      restoreMatrixScroll(scrollTop);
+    });
+    document.querySelector<HTMLInputElement>("#matrix-search-input")?.addEventListener("keydown", async (ev) => {
+      if (ev.key === "Escape" && !ev.isComposing) {
+        if (modal !== matrixModal || matrixModal.scanning || matrixModal.aligning) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        await setModal({ kind: "none" });
+      }
+    });
+    document.querySelector("#matrix-rescan-all-btn")?.addEventListener("click", () => {
+      if (modal !== matrixModal || !snapshot) return;
+      const targets = snapshot.accounts
+        .filter((a) => a.authState === "authenticated")
+        .map((a) => ({ providerId: a.providerId, uuid: a.uuid }));
+      if (targets.length === 0) {
+        matrixModal.lastAction = t("没有已登录的账号可体检");
+        render();
+        return;
+      }
+      void matrixScanAccounts(matrixModal, targets);
+    });
+    document.querySelector("#matrix-align-all-btn")?.addEventListener("click", () => {
+      if (modal !== matrixModal) return;
+      void matrixAlignAccounts(matrixModal, null);
+    });
+    document.querySelectorAll<HTMLElement>("[data-matrix-scan-account]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (modal !== matrixModal || modal.scanning || modal.aligning) return;
+        const [providerId, uuid] = (btn.dataset.matrixScanAccount ?? "").split("|");
+        if (!providerId || !uuid) return;
+        void matrixScanAccounts(matrixModal, [{ providerId, uuid }]);
+      });
+    });
+    document.querySelectorAll<HTMLElement>("[data-matrix-align-account]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (modal !== matrixModal || modal.scanning || modal.aligning) return;
+        const [providerId, uuid] = (btn.dataset.matrixAlignAccount ?? "").split("|");
+        if (!providerId || !uuid) return;
+        void matrixAlignAccounts(matrixModal, [{ providerId, uuid }]);
+      });
+    });
+    document.querySelectorAll<HTMLElement>("[data-matrix-open-settings]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (modal !== matrixModal || modal.scanning || modal.aligning) return;
+        const [providerId, uuid] = (btn.dataset.matrixOpenSettings ?? "").split("|");
+        if (!providerId || !uuid) return;
+        const acc = state.accounts.find((a) => a.providerId === providerId && a.uuid === uuid);
+        if (!acc) return;
+        await setModal(buildRenameModalDraft(acc));
+      });
+    });
+    document.querySelectorAll<HTMLElement>("[data-matrix-select-account]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (modal !== matrixModal || modal.scanning || modal.aligning) return;
+        const [providerId, uuid] = (btn.dataset.matrixSelectAccount ?? "").split("|");
+        if (!providerId || !uuid) return;
+        await setModal({ kind: "none" });
+        await openAccountSession(providerId as ProviderId, uuid);
+      });
+    });
+  }
   document.querySelectorAll<HTMLElement>("[data-account-proxy-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "rename" || modal.saving || modal.proxyTesting) return;
