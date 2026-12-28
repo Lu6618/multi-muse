@@ -330,7 +330,7 @@ jobs:
     if: >-
       inputs.platforms == 'all' ||
       inputs.platforms == 'ios'
-    runs-on: macos-14
+    runs-on: macos-26
     timeout-minutes: 60
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
