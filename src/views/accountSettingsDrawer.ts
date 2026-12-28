@@ -158,6 +158,12 @@ function renderFingerprintCard(report: AccountEnvironmentReport | null): string 
  * 账号设置抽屉（右侧滑出）。用于 modal.kind === "rename"（编辑已有账号）；新建账号仍走原有居中弹窗。
  * 仅返回 HTML 字符串，不挂事件；所有交互由 main.ts 的事件委托/绑定驱动。
  */
+function accAuthLabel(acc: AccountRecord): string {
+  if (acc.authState === "authenticated") return t("在线");
+  if (acc.authState === "logged_out") return t("需重新登录");
+  return t("登录待确认");
+}
+
 export function renderAccountSettingsDrawerHtml(
   state: ManagerSnapshot,
   modal: Extract<ModalMode, { kind: "rename" }>,
@@ -259,12 +265,14 @@ export function renderAccountSettingsDrawerHtml(
       <aside class="muse-account-drawer" data-account-drawer="1">
         <header class="muse-drawer-head" data-wx-drag="1">
           <div class="muse-drawer-head-main">
-            <div class="muse-drawer-avatar">${escapeHtml(
+            <div class="muse-drawer-avatar" style="background:${escapeHtml(
+              normalizeAccountColor(modal.colorDraft ?? null) ?? currentAcc.color ?? "var(--mm-accent)"
+            )}">${escapeHtml(
               Array.from((currentAcc.alias || "A").trim())[0]?.toUpperCase() || "A"
             )}</div>
             <div class="muse-drawer-head-text">
-              <div class="muse-drawer-title">${tHtml("账号设置")}</div>
-              <div class="muse-drawer-sub">${escapeHtml(localizeProviderShortName(targetProvider))} · ${escapeHtml(currentAcc.alias)}</div>
+              <div class="muse-drawer-title">${escapeHtml(currentAcc.alias || t("账号设置"))}</div>
+              <div class="muse-drawer-sub">${escapeHtml(localizeProviderShortName(targetProvider))} · ${tHtml("账号设置")} · ${escapeHtml(accAuthLabel(currentAcc))}</div>
             </div>
           </div>
           <button class="muse-drawer-close" data-account-drawer-close="1" type="button" title="${tHtml("关闭")}" aria-label="${tHtml("关闭")}" ${saving ? "disabled" : ""}>${ICON_X}</button>

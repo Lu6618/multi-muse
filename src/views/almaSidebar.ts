@@ -89,8 +89,6 @@ export interface AlmaSidebarRenderParams {
   themePlugins?: readonly ThemePluginPackage[];
   activeThemePluginId?: string;
   themePluginName?: string;
-  matrixRiskCount?: number;
-  matrixActive?: boolean;
   /** 列表顶栏搜索框展开态；未传时按 `searchQuery` 是否非空推断（有查询词即视为已展开）。 */
   searchExpanded?: boolean;
   /** 列表顶栏标题；未传时按 desktopTab 映射：chats→会话 / groups→群聊 / pools→代理池 / notes→笔记。 */
@@ -101,7 +99,6 @@ export interface AlmaSidebarRenderParams {
   resumeBannerHtml?: string;
 }
 
-const ICON_MATRIX_RAIL = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="7" rx="3.5"/><rect x="3" y="14" width="7" height="7" rx="3.5"/><path d="M14.5 14.5h6v6h-6z"/><circle cx="6.5" cy="6.5" r="0.9" fill="currentColor" stroke="none"/></svg>`;
 const ICON_PLUS_SB = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
 const ICON_REFRESH_SB = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.5 2v6h-6"/><path d="M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>`;
 
@@ -170,8 +167,6 @@ export function renderAlmaSidebar(params: AlmaSidebarRenderParams): string {
   const alertCount = params.alertCount ?? 0;
   const searchQuery = params.searchQuery ?? "";
   const syncInd = params.syncInd ?? null;
-  const matrixRiskCount = params.matrixRiskCount ?? 0;
-  const matrixActive = params.matrixActive ?? false;
 
   const installedThemes = params.themePlugins ?? listBuiltinThemePlugins();
   const activeTheme = resolveThemePlugin(
@@ -252,7 +247,7 @@ export function renderAlmaSidebar(params: AlmaSidebarRenderParams): string {
   const effectiveSearchExpanded = params.searchExpanded ?? searchQuery !== "";
 
   return `
-    <aside class="alma-sidebar middle-column wx-middle-col ${sidebarVisible ? "" : "is-collapsed"}${matrixActive ? " is-matrix-deck" : ""}"${sidebarVisible ? "" : " inert"} aria-label="${tHtml("主导航")}">
+    <aside class="alma-sidebar middle-column wx-middle-col ${sidebarVisible ? "" : "is-collapsed"}"${sidebarVisible ? "" : " inert"} aria-label="${tHtml("主导航")}">
       <div class="alma-sb-head" data-wx-drag="1">
         <div class="alma-sb-brand" data-wx-drag="1">
           ${isMac ? "" : `<span class="alma-sb-brand-img-wrap">${renderAppLogoSvg("alma-sb-brand-img")}</span><span class="alma-sb-brand-name">multi-muse</span>`}
@@ -264,8 +259,6 @@ export function renderAlmaSidebar(params: AlmaSidebarRenderParams): string {
         </div>
       </div>
       <nav class="alma-sb-modes alma-sb-nav" role="tablist" aria-label="${tHtml("工作台分区")}">
-        <button id="alma-matrix-btn" class="alma-sb-rail-tool alma-matrix-tool ${matrixActive ? "active" : ""} ${matrixRiskCount > 0 ? "has-risk" : ""}" type="button" title="${matrixActive ? tHtml("返回账号矩阵") : tHtml("账号矩阵总览")}" aria-label="${tHtml("账号矩阵总览")}" aria-pressed="${matrixActive}">${ICON_MATRIX_RAIL}${matrixRiskCount > 0 ? `<span class="alma-matrix-badge" aria-hidden="true">${matrixRiskCount > 9 ? "9+" : matrixRiskCount}</span>` : ""}</button>
-        <span class="alma-sb-rail-sep" aria-hidden="true"></span>
         ${modeBtn(MODE_TABS[0], workspaceBadge, workspaceAlert)}
         ${modeBtn(MODE_TABS[1], groupsBadge, groupsAlert)}
         ${modeBtn(MODE_TABS[2], 0, false)}
