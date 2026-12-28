@@ -1,6 +1,6 @@
 import { escapeHtml, t, tHtml } from "../i18n";
 import type { ModalMode } from "../state/uiTypes";
-import type { ManagerSnapshot } from "../types";
+import type { AccountRecord, ManagerSnapshot } from "../types";
 import {
   buildMatrixRows,
   matrixFilterCounts,
@@ -219,7 +219,8 @@ function renderCard(row: MatrixAccountRow, modal: MatrixModal, now: number): str
 export function renderMatrixConsoleHtml(
   state: ManagerSnapshot,
   modal: MatrixModal,
-  overlayClass: string
+  overlayClass: string,
+  opts: { embedded?: boolean } = {}
 ): string {
   const now = Date.now();
   const rows = buildMatrixRows(state);
@@ -263,9 +264,9 @@ export function renderMatrixConsoleHtml(
         <button class="mtx-action-btn is-accent" data-matrix-filter="all" type="button">${tHtml("查看全部账号")}</button>
       </div>`;
 
-  return `
-    <div class="${overlayClass} mtx-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("账号矩阵总览")}">
-      <section class="mtx-console" data-matrix-console="1">
+  const embedded = Boolean(opts.embedded);
+  const consoleMarkup = `
+      <section class="mtx-console${embedded ? " mtx-console-embedded" : ""}" data-matrix-console="1"${embedded ? ` role="region"` : ""}>
         <header class="mtx-header" data-wx-drag="1">
           <div class="mtx-brand">
             <div class="mtx-brand-mark" aria-hidden="true">${ICON_RADAR}</div>
@@ -282,7 +283,7 @@ export function renderMatrixConsoleHtml(
             <button id="matrix-align-all-btn" class="mtx-btn accent" type="button" ${busy || !hasDrift ? "disabled" : ""} title="${hasDrift ? tHtml("为 {0} 个漂移账号按出口自动对齐时区与语言", summary.driftCount) : tHtml("没有需要对齐的账号")}">
               ${ICON_ALIGN}<span>${aligning ? tHtml("对齐中 {0}/{1}…", progressDone, progressTotal) : tHtml("一键对齐环境{0}", hasDrift ? ` (${summary.driftCount})` : "")}</span>
             </button>
-            <button id="matrix-close-btn" class="mtx-btn ghost" type="button" title="${tHtml("返回当前会话")}">${ICON_CLOSE}<span>${tHtml("返回会话")}</span></button>
+            <button id="matrix-close-btn" class="mtx-btn ghost" type="button" title="${embedded ? tHtml("进入当前会话") : tHtml("返回当前会话")}">${embedded ? ICON_ENTER : ICON_CLOSE}<span>${embedded ? tHtml("进入会话") : tHtml("返回会话")}</span></button>
           </div>
         </header>
 
@@ -349,7 +350,79 @@ export function renderMatrixConsoleHtml(
           <div class="mtx-grid">${cardsHtml}</div>
         </div>
       </section>
+  `;
+  if (embedded) return consoleMarkup;
+  return `
+    <div class="${overlayClass} mtx-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("账号矩阵总览")}">
+      ${consoleMarkup}
     </div>
+  `;
+}
+
+/** 右侧常驻「环境舱」：账号会话页里直接看到出口 / 时区 / 稳定指纹 / 防护 / 风险，并一键体检或对齐。 */
+export function renderAccountCockpitHtml(
+  state: ManagerSnapshot,
+  acc: AccountRecord
+): string {
+  const row = buildMatrixRows(state).find(
+    (r) => r.providerId === acc.providerId && r.uuid === acc.uuid
+  );
+  if (!row) return "";
+  const canAlign = row.risks.some((r) => r.fix === "align");
+  const regionCls = (regionCode(row.exitRegion) ?? "").toLowerCase();
+  const pid = escapeHtml(row.providerId);
+  const uuid = escapeHtml(row.uuid);
+  return `
+    <section class="wx-cockpit" data-cockpit-key="${escapeHtml(row.key)}">
+      <div class="wx-cockpit-head">
+        <span class="wx-cockpit-kicker">ENV COCKPIT · ${escapeHtml(row.displayName)}</span>
+        <span class="mtx-tier-pill tier-${row.tier}">${escapeHtml(t(tierLabel(row.tier)))}</span>
+      </div>
+      <div class="wx-cockpit-hero">
+        <div class="mtx-fp-emblem" style="--mtx-fp-hue:${row.fingerprintHue}">
+          <svg viewBox="0 0 48 48" class="mtx-fp-ring" aria-hidden="true">
+            <circle cx="24" cy="24" r="21" class="mtx-fp-ring-bg"/>
+            <circle cx="24" cy="24" r="21" class="mtx-fp-ring-arc" stroke-dasharray="${18 + (row.fingerprintHue % 30)} 120" transform="rotate(${row.fingerprintHue % 360} 24 24)"/>
+            <circle cx="24" cy="24" r="14" class="mtx-fp-ring-inner"/>
+          </svg>
+          <span class="mtx-fp-emblem-glyph">${ICON_FP}</span>
+        </div>
+        <div class="wx-cockpit-id">
+          <div class="wx-cockpit-route" title="${escapeHtml(row.routeLabel)}">
+            <span class="mtx-route-dot proxy-${row.proxyMode}"></span>
+            <span>${escapeHtml(row.routeLabel)}</span>
+          </div>
+          <div class="wx-cockpit-seed" title="${escapeHtml(row.fingerprintSeed)}">
+            ${tHtml("稳定指纹")} <strong>${escapeHtml(row.fingerprintShort)}</strong> · ${row.fingerprintResetNonce === 0 ? tHtml("初始派生") : tHtml("已重置 ×{0}", row.fingerprintResetNonce)}
+          </div>
+        </div>
+      </div>
+      <div class="wx-cockpit-grid">
+        <div class="wx-cockpit-cell">
+          <span class="wx-cockpit-cell-label">${tHtml("出口")}</span>
+          <strong>${row.exitRegionShort ? `<span class="mtx-region-pill${regionCls ? ` region-${regionCls}` : ""}">${escapeHtml(row.exitRegionShort)}</span>` : tHtml("未验证")}</strong>
+          <small class="mtx-mono">${row.exitIp ? escapeHtml(row.exitIp) : tHtml("尚未实测")}${row.latencyMs !== null ? ` · ${row.latencyMs}ms` : ""}</small>
+        </div>
+        <div class="wx-cockpit-cell">
+          <span class="wx-cockpit-cell-label">${tHtml("时区 / 语言")}</span>
+          <strong class="${row.timezoneAligned && row.localeAligned ? "is-ok" : "is-warn"}">${row.timezoneAligned && row.localeAligned ? tHtml("已对齐") : tHtml("未对齐")}</strong>
+          <small>${escapeHtml(row.timezone ?? t("跟随系统"))} · ${escapeHtml(row.locale ?? t("跟随系统"))}</small>
+        </div>
+      </div>
+      <div class="wx-cockpit-guards">
+        <span class="${row.webrtcGuard ? "is-on" : "is-off"}">WebRTC</span>
+        <span class="${row.blockIpv6 ? "is-on" : "is-off"}">IPv6</span>
+        <span class="${row.dnsRemote ? "is-on" : "is-off"}">DNS</span>
+        ${row.quotaLabel ? `<span class="is-on">${tHtml("额度")} ${escapeHtml(row.quotaLabel)}</span>` : ""}
+      </div>
+      <div class="wx-cockpit-risks">${renderRiskChips(row.risks)}</div>
+      <div class="wx-cockpit-actions">
+        <button class="mtx-action-btn" data-cockpit-action="scan" data-provider-id="${pid}" data-cockpit-uuid="${uuid}" type="button">${ICON_RADAR}${tHtml("体检")}</button>
+        ${canAlign ? `<button class="mtx-action-btn is-accent" data-cockpit-action="align" data-provider-id="${pid}" data-cockpit-uuid="${uuid}" type="button">${ICON_ALIGN}${tHtml("对齐环境")}</button>` : ""}
+        <span class="mtx-action-spacer"></span>
+        <button class="mtx-action-btn is-primary" data-cockpit-action="settings" data-provider-id="${pid}" data-cockpit-uuid="${uuid}" type="button">${ICON_GEAR}${tHtml("完整设置")}</button>
+      </div>
+    </section>
   `;
 }
 

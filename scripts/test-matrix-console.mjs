@@ -254,6 +254,45 @@ for (const needle of [
 const css = readFileSync(new URL("../src/styles/matrix-console.css", import.meta.url), "utf8");
 assert.ok(css.includes(".mtx-console") && css.includes(".mtx-card") && css.includes("@media (max-width: 860px)"));
 assert.ok(!css.includes("@layer mm-guard"));
+// 8. 内联主舞台 / 环境舱 / 启动器网格
+const embeddedHtml = view.renderMatrixConsoleHtml(
+  evilState,
+  { kind: "matrix", filter: "all", query: "" },
+  "inline-modal",
+  { embedded: true }
+);
+assert.ok(embeddedHtml.includes("mtx-console-embedded"));
+assert.ok(!embeddedHtml.includes("mtx-overlay"), "embedded matrix stage must not render a modal backdrop");
+assert.ok(embeddedHtml.includes("进入会话"));
+const cockpitHtml = view.renderAccountCockpitHtml(evilState, evilState.accounts.find((a) => a.uuid === "a2"));
+assert.ok(cockpitHtml.includes("ENV COCKPIT"));
+assert.ok(cockpitHtml.includes("稳定指纹"));
+assert.ok(cockpitHtml.includes('data-cockpit-action="scan"'));
+assert.ok(cockpitHtml.includes('data-cockpit-action="align"'));
+assert.ok(cockpitHtml.includes('data-cockpit-action="settings"'));
+assert.ok(cockpitHtml.includes("&lt;img src=x onerror=alert(1)&gt;"), "cockpit escapes account alias");
+assert.ok(!cockpitHtml.includes("<img src=x onerror"));
+const railActive = sidebar.renderAlmaSidebar({
+  state: { accounts: [], providers: [], groupChats: [], platform: "macos", settings: {} },
+  themeMode: "light", themeLabelText: "Light", themeIconSvg: "", hasUpdate: false, matrixActive: true,
+});
+assert.ok(railActive.includes("is-matrix-deck"));
+assert.ok(railActive.includes("alma-matrix-tool active"));
+for (const needle of [
+  'let desktopStageDeck: "matrix" | "session" = "matrix";',
+  'renderMatrixConsoleHtml(state, matrixDeckState, "inline-modal", { embedded: true })',
+  "renderAccountCockpitHtml(state, acc)",
+  'id="stage-matrix-btn"',
+  'alma-account-tile',
+  'alma-account-deck',
+  "data-cockpit-action",
+]) {
+  assert.ok(mainSource.includes(needle), `main.ts must wire layout deck: ${needle}`);
+}
+assert.ok(css.includes(".wx-stage.wx-stage-matrix") && css.includes(".mtx-console-embedded"));
+assert.ok(css.includes(".alma-account-tile") && css.includes(".alma-sb-list.alma-account-deck"));
+assert.ok(css.includes(".wx-cockpit"));
+
 const stylesEntry = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 assert.ok(stylesEntry.includes('@import "./styles/matrix-console.css";'));
 const poolsSource = readFileSync(new URL("../src/views/poolsPanel.ts", import.meta.url), "utf8");

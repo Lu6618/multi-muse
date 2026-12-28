@@ -72,3 +72,13 @@
 - **线路拓扑**：代理池页顶部新增「线路拓扑」条（全局前置线路 → 代理池节点：IPv6 开关 / 容灾中 / 动态轮换 / 绑定账号首字 → 点击节点直接编辑代理池）。
 - 新增 `scripts/test-matrix-console.mjs`（FNV/seed 与 Rust 同口径、风险与冲突分诊、筛选搜索、渲染 XSS、扫描进度、拓扑接线）与 `test-matrix-console` 自动纳入 `verify.mjs`。
 - 视觉核验：用合成数据渲染亮色 / 暗色矩阵控制台页面并通过 headless Chrome 截图确认布局与对比度；`npm test` 18 passed / 1 skipped。
+
+## 第三轮 · 默认布局重构：Control Deck（不再是旧三栏 + 对话）
+
+用户反馈「默认打开还是旧 UI、布局没变，矩阵只是弹窗」。本轮把调研里的产品形态真正落到**默认主界面**，不再藏在弹窗里：
+
+- **Muse Launcher（默认落地页）**：桌面端启动默认进入内联「账号矩阵运营台」（`desktopStageDeck = "matrix"`，不再只是 modal）。主舞台直接展示环境总览、风险分级、出口冲突雷达、一键体检/对齐；账号列改成 2 列自适应启动器卡片网格（`.alma-account-deck` / `.alma-account-tile`）：每张卡带账号色条、头像、额度环/进度、出口地区、稳定指纹 `#hash`、风险徽标，窄侧栏自动 2 列、宽侧栏自适应更多列。
+- **MuseChrome（常驻环境舱）**：会话舞台右侧默认常驻 258px 环境舱（`desktopDrawerOpen` 默认开启并持久化）。抽屉顶部改为 `ENV COCKPIT` 卡片：指纹徽章、线路、出口/IP/延迟、时区语言对齐、WebRTC/IPv6/DNS 防护、额度、风险标签，以及「体检 / 对齐环境 / 完整设置」快捷按钮；原有详情卡保留在下方。顶栏新增「矩阵」按钮随时返回矩阵主舞台；侧栏矩阵图标/入口条同步高亮。
+- **舞台切换与后端联动**：矩阵主舞台通过 `set_modal_active(true)` 隐藏原生子 WebView 并铺满主舞台；点击账号卡片 / 「进入」/ 群聊通过 `openAccountSession` 与 `callCommand` 自动切回会话舞台并恢复 WebView；关闭弹窗回到矩阵时保持隐藏；侧栏与主舞台状态互不丢。
+- **Muse Panel 线路拓扑**延续上一轮；矩阵页与启动器卡片、环境舱共用同一套 risk 行数据，保证三处一致。
+- 验证：借助桌面浏览器 harness 截图确认三处新布局（矩阵落地页、启动器网格、常驻环境舱），`npm test` 18 passed / 1 skipped，`test-matrix-console.mjs` 增加嵌入主舞台 / 环境舱 / 启动器接线断言。

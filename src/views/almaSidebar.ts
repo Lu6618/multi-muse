@@ -90,6 +90,7 @@ export interface AlmaSidebarRenderParams {
   activeThemePluginId?: string;
   themePluginName?: string;
   matrixRiskCount?: number;
+  matrixActive?: boolean;
   /** 列表顶栏搜索框展开态；未传时按 `searchQuery` 是否非空推断（有查询词即视为已展开）。 */
   searchExpanded?: boolean;
   /** 列表顶栏标题；未传时按 desktopTab 映射：chats→会话 / groups→群聊 / pools→代理池 / notes→笔记。 */
@@ -170,6 +171,7 @@ export function renderAlmaSidebar(params: AlmaSidebarRenderParams): string {
   const searchQuery = params.searchQuery ?? "";
   const syncInd = params.syncInd ?? null;
   const matrixRiskCount = params.matrixRiskCount ?? 0;
+  const matrixActive = params.matrixActive ?? false;
 
   const installedThemes = params.themePlugins ?? listBuiltinThemePlugins();
   const activeTheme = resolveThemePlugin(
@@ -250,7 +252,7 @@ export function renderAlmaSidebar(params: AlmaSidebarRenderParams): string {
   const effectiveSearchExpanded = params.searchExpanded ?? searchQuery !== "";
 
   return `
-    <aside class="alma-sidebar middle-column wx-middle-col ${sidebarVisible ? "" : "is-collapsed"}"${sidebarVisible ? "" : " inert"} aria-label="${tHtml("主导航")}">
+    <aside class="alma-sidebar middle-column wx-middle-col ${sidebarVisible ? "" : "is-collapsed"}${matrixActive ? " is-matrix-deck" : ""}"${sidebarVisible ? "" : " inert"} aria-label="${tHtml("主导航")}">
       <div class="alma-sb-head" data-wx-drag="1">
         <div class="alma-sb-brand" data-wx-drag="1">
           ${isMac ? "" : `<span class="alma-sb-brand-img-wrap">${renderAppLogoSvg("alma-sb-brand-img")}</span><span class="alma-sb-brand-name">multi-muse</span>`}
@@ -262,7 +264,7 @@ export function renderAlmaSidebar(params: AlmaSidebarRenderParams): string {
         </div>
       </div>
       <nav class="alma-sb-modes alma-sb-nav" role="tablist" aria-label="${tHtml("工作台分区")}">
-        <button id="alma-matrix-btn" class="alma-sb-rail-tool alma-matrix-tool ${matrixRiskCount > 0 ? "has-risk" : ""}" type="button" title="${tHtml("账号矩阵总览")}" aria-label="${tHtml("账号矩阵总览")}">${ICON_MATRIX_RAIL}${matrixRiskCount > 0 ? `<span class="alma-matrix-badge" aria-hidden="true">${matrixRiskCount > 9 ? "9+" : matrixRiskCount}</span>` : ""}</button>
+        <button id="alma-matrix-btn" class="alma-sb-rail-tool alma-matrix-tool ${matrixActive ? "active" : ""} ${matrixRiskCount > 0 ? "has-risk" : ""}" type="button" title="${matrixActive ? tHtml("返回账号矩阵") : tHtml("账号矩阵总览")}" aria-label="${tHtml("账号矩阵总览")}" aria-pressed="${matrixActive}">${ICON_MATRIX_RAIL}${matrixRiskCount > 0 ? `<span class="alma-matrix-badge" aria-hidden="true">${matrixRiskCount > 9 ? "9+" : matrixRiskCount}</span>` : ""}</button>
         <span class="alma-sb-rail-sep" aria-hidden="true"></span>
         ${modeBtn(MODE_TABS[0], workspaceBadge, workspaceAlert)}
         ${modeBtn(MODE_TABS[1], groupsBadge, groupsAlert)}

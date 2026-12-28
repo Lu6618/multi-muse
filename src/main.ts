@@ -90,8 +90,8 @@ import {
 import { renderGroupsPanel } from "./views/groupsPanel";
 import { renderPoolsPanel, routeStatusText } from "./views/poolsPanel";
 import { renderAccountSettingsDrawerHtml } from "./views/accountSettingsDrawer";
-import { renderMatrixConsoleHtml, matrixScrollTopFromDom } from "./views/matrixConsole";
-import { buildMatrixRows, summarizeMatrixRows, type MatrixFilter } from "./utils/matrixConsole";
+import { renderMatrixConsoleHtml, renderAccountCockpitHtml, matrixScrollTopFromDom } from "./views/matrixConsole";
+import { buildMatrixRows, summarizeMatrixRows, fingerprintSeedFor, fingerprintHueFor, type MatrixFilter } from "./utils/matrixConsole";
 import {
   accountExitCapsule,
   accountProxyMode,
@@ -2126,7 +2126,21 @@ type DesktopTab = "chats" | "groups" | "pools" | "notes";
 let desktopTab: DesktopTab = "chats";
 let desktopSearchQuery = "";
 let desktopQuickMenuOpen = false;
-let desktopDrawerOpen = false;
+const ENV_COCKPIT_OPEN_KEY = "maam_env_cockpit_open";
+let desktopDrawerOpen = (() => {
+  try {
+    return localStorage.getItem(ENV_COCKPIT_OPEN_KEY) !== "0";
+  } catch {
+    return true;
+  }
+})();
+/** 桌面默认主舞台：账号矩阵（Muse Launcher 式 landing），选择账号后进入会话舞台。 */
+let desktopStageDeck: "matrix" | "session" = "matrix";
+const matrixDeckState: Extract<ModalMode, { kind: "matrix" }> = {
+  kind: "matrix",
+  filter: "all",
+  query: "",
+};
 let groupTargetPopoverOpen = false;
 const desktopPinnedIds = new Set<string>(loadStringSetStorage(DESKTOP_PINNED_IDS_KEY));
 // Alma 侧栏「平台筛选」下拉（listbox）：仅 desktopTab === "chats" 且存在多个筛选项时渲染。
@@ -2145,7 +2159,7 @@ function closeDesktopQuickMenuState(): void {
   desktopQuickMenuOpen = false;
   if (!desktopQuickMenuModalElevated) return;
   desktopQuickMenuModalElevated = false;
-  if (modal.kind === "none") {
+  if (modal.kind === "none" && desktopStageDeck !== "matrix") {
     void invoke("set_modal_active", { active: false }).catch(() => {});
   }
 }
@@ -2159,7 +2173,7 @@ async function setDesktopQuickMenuOpen(next: boolean): Promise<void> {
   // 三弹层互斥：打开「+ 新建」时收起平台筛选下拉与底栏「更多」弹层。
   closeSidebarPopoversExcept("quick-plus");
   desktopQuickMenuOpen = true;
-  const needRaise = !desktopSidebarLayout.sidebarVisible && modal.kind === "none";
+  const needRaise = !desktopSidebarLayout.sidebarVisible && modal.kind === "none" && desktopStageDeck !== "matrix";
   if (needRaise && !desktopQuickMenuModalElevated) {
     desktopQuickMenuModalElevated = true;
     try {
@@ -2304,6 +2318,10 @@ function canShowDesktopDrawer(): boolean {
 
 async function setDesktopDrawerOpen(open: boolean): Promise<void> {
   desktopDrawerOpen = open;
+  try {
+    localStorage.setItem(ENV_COCKPIT_OPEN_KEY, open ? "1" : "0");
+  } catch {
+  }
   try {
     await invoke<void>("set_desktop_drawer_open", { open });
   } catch {
@@ -2954,6 +2972,8 @@ function renderDesktopSidebar(state: ManagerSnapshot): string {
     conflictsHtml: renderConflictsHtml(state),
     resumeBannerHtml: renderAlmaResumeBanner(state),
     bodyHtml,
+    listTitle: desktopStageDeck === "matrix" ? t("账号") : undefined,
+    matrixActive: desktopStageDeck === "matrix",
     moreMenuOpen: almaMoreMenuOpen,
     alertCount: countDashboardAlerts(state),
     themeMode,
@@ -3318,6 +3338,14 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
         : presence.label;
     const subParts = [localizeProviderShortName(prov), lightweight ? t("协议") : t("网页")];
     const modeTitle = `${localizeProviderShortName(prov)} · ${lightweight ? t("⚡ 协议模式") : t("网页隔离")}`;
+    const tileFpSeed = fingerprintSeedFor(acc.uuid, acc.fingerprintResetNonce ?? 0);
+    const tileFpHue = fingerprintHueFor(tileFpSeed);
+    const tileAccent = acc.color || `hsl(${tileFpHue} 62% 52%)`;
+    const tileExit = accountExitCapsule(acc);
+    const tileQuotaPct =
+      sidebarQuota && typeof sidebarQuota.remainingPct === "number"
+        ? Math.max(0, Math.min(100, sidebarQuota.remainingPct))
+        : null;
 
     entries.push({
       id,
@@ -3327,20 +3355,27 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       attention: isAlertSub || unread > 0,
       timeMs: acc.createdAtMs,
       html: `
-        <div class="wx-chat-row alma-sb-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${isBusy ? "is-busy" : ""} ${isLowQuota ? "is-low-quota" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""} ${isAlertSub ? "is-alert" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" title="${escapeHtml(displayName)}">
-          <span class="alma-sb-lead">
-            <span class="alma-sb-ico is-${escapeHtml(acc.providerId)}" title="${escapeHtml(modeTitle)}">${renderProviderLogo(prov, "alma-sb-ico-img")}</span>
-            <span class="alma-sb-dot ${presence.state}" title="${escapeHtml(dotTitle)}"></span>
+        <div class="wx-chat-row alma-sb-row alma-account-tile ${active ? "active" : ""} ${switching ? "switching" : ""} ${isBusy ? "is-busy" : ""} ${isLowQuota ? "is-low-quota" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""} ${isAlertSub ? "is-alert" : ""}" style="--account-color:${escapeHtml(tileAccent)};--account-fp-hue:${tileFpHue}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" title="${escapeHtml(displayName)}">
+          <span class="alma-tile-top">
+            <span class="alma-sb-lead">
+              <span class="alma-sb-ico is-${escapeHtml(acc.providerId)}" title="${escapeHtml(modeTitle)}">${renderProviderLogo(prov, "alma-sb-ico-img")}</span>
+              <span class="alma-sb-dot ${presence.state}" title="${escapeHtml(dotTitle)}"></span>
+            </span>
+            ${issue ? `<span class="alma-sb-alert ${issue.severity === "warn" ? "is-warn" : "is-error"}" title="${escapeHtml(issue.detailText)}">${escapeHtml(issue.badgeText)}</span>` : ""}
+            ${renderAlmaUnreadMicro(unread)}
           </span>
           <span class="alma-sb-main">
             <span class="wx-chat-name alma-sb-name" title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
             <span class="alma-sb-sub">${escapeHtml(subParts.join(" · "))}${(() => { const kr = resolveAccountKeepReadyBadge(state, acc); return kr ? ` · ${escapeHtml(kr.label)}` : ""; })()}</span>
           </span>
+          <span class="alma-tile-meta">
+            <span class="alma-tile-exit ${tileExit ? "has-exit" : "is-direct"}" title="${tileExit ? escapeHtml(t("出口地区：{0}", tileExit.text)) : tHtml("系统直连")}"><i aria-hidden="true"></i>${escapeHtml(tileExit ? (tileExit.region || tileExit.ip) : t("直连"))}</span>
+            <span class="alma-tile-fp" title="${escapeHtml(t("稳定指纹 seed：{0}", tileFpSeed))}">#${escapeHtml(tileFpSeed.slice(-4))}</span>
+          </span>
+          ${tileQuotaPct !== null ? `<span class="alma-tile-quota-track ${sidebarQuota?.tone ?? "normal"}"><span style="width:${tileQuotaPct}%"></span></span>` : ""}
           <span class="alma-sb-tail">
             ${proxyDotHtml}
             ${renderAlmaQuotaMicro(acc, sidebarQuota)}
-            ${issue ? `<span class="alma-sb-alert ${issue.severity === "warn" ? "is-warn" : "is-error"}" title="${escapeHtml(issue.detailText)}">${escapeHtml(issue.badgeText)}</span>` : ""}
-            ${renderAlmaUnreadMicro(unread)}
             <span class="alma-sb-ops">
               ${renderAlmaPinOp(id, pinned)}
               <button class="wx-chat-del-btn alma-sb-op ${presence.state === "offline" ? "always-show" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("移除该账号")}" type="button">${ICON_TRASH}</button>
@@ -3477,7 +3512,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
   const matrixSummary = summarizeMatrixRows(buildMatrixRows(state));
   const matrixStripHtml = q
     ? ""
-    : `<button id="alma-matrix-strip" class="alma-matrix-strip ${matrixSummary.needingAttention > 0 || matrixSummary.sameExitAccounts > 0 ? "is-alert" : "is-ok"}" type="button" title="${tHtml("打开账号矩阵总览")}">
+    : `<button id="alma-matrix-strip" class="alma-matrix-strip ${desktopStageDeck === "matrix" ? "is-active" : ""} ${matrixSummary.needingAttention > 0 || matrixSummary.sameExitAccounts > 0 ? "is-alert" : "is-ok"}" type="button" title="${tHtml("打开账号矩阵总览")}">
         <span class="alma-matrix-strip-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="7" rx="3.5"/><rect x="3" y="14" width="7" height="7" rx="3.5"/><path d="M14.5 14.5h6v6h-6z"/><circle cx="6.5" cy="6.5" r="0.9" fill="currentColor" stroke="none"/></svg></span>
         <span class="alma-matrix-strip-body">
           <span class="alma-matrix-strip-title">${tHtml("账号矩阵运营台")}</span>
@@ -3485,7 +3520,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
         </span>
         <span class="alma-matrix-strip-pill">${matrixSummary.needingAttention > 0 || matrixSummary.sameExitAccounts > 0 ? tHtml("待治理 {0}", Math.max(matrixSummary.needingAttention, matrixSummary.sameExitAccounts)) : tHtml("全部就绪")}</span>
       </button>`;
-  return `${matrixStripHtml}<div class="wx-chat-list alma-sb-list">${sectionHtml(t("需关注"), "is-attention", attentionEntries)}${sectionHtml(t("置顶"), "is-pinned", pinnedEntries)}${sectionHtml(t("账号与工作台"), "is-rest", restEntries)}${hitsHtml}</div>`;
+  return `${matrixStripHtml}<div class="wx-chat-list alma-sb-list alma-account-deck">${sectionHtml(t("需关注"), "is-attention", attentionEntries)}${sectionHtml(t("置顶"), "is-pinned", pinnedEntries)}${sectionHtml(t("账号与工作台"), "is-rest", restEntries)}${hitsHtml}</div>`;
 }
 
 function renderDesktopGroupsTab(state: ManagerSnapshot, query: string): string {
@@ -4136,10 +4171,17 @@ function renderDesktopDetailDrawer(
     acc.providerId !== "cue" &&
     (supportsAccountProxy(state.platform) || isMobilePlatform(state.platform));
 
+  const accountCloseHeader = `
+    <div class="wx-drawer-header">
+      <span>${tHtml("环境舱")}</span>
+      <button id="desktop-drawer-close-btn" class="wx-drawer-close" title="${tHtml("收起环境舱")}" type="button">×</button>
+    </div>
+  `;
   return `
     <aside class="wx-detail-drawer">
-      ${closeHeader}
+      ${accountCloseHeader}
       <div class="wx-drawer-body">
+        ${renderAccountCockpitHtml(state, acc)}
         <div class="wx-drawer-card wx-drawer-profile-card">
           <div class="wx-drawer-profile-top">
             <div class="wx-drawer-av ${toneClass}">
@@ -4507,6 +4549,14 @@ function renderDesktopStageArea(
   // 折叠态下菜单唯一渲染在舞台内（侧栏已不再输出），避免重复 #desktop-quick-backdrop。
   const stageQuickMenuHtml = sidebarCollapsed ? renderDesktopQuickMenu(state) : "";
 
+  if (!isMobilePlatform(state.platform) && desktopStageDeck === "matrix") {
+    return `
+      <main class="wx-stage wx-stage-matrix">
+        ${renderMatrixConsoleHtml(state, matrixDeckState, "inline-modal", { embedded: true })}
+      </main>
+    `;
+  }
+
   if (isWebViewStage && displayAcc) {
     const prov = state.providers.find((p) => p.id === displayAcc.providerId) ?? provider;
     const quotaState = resolveQuotaState(displayAcc);
@@ -4570,6 +4620,7 @@ function renderDesktopStageArea(
           </div>
           ${recoveryPillHtml}
           <div class="wx-stage-actions alma-topbar-actions">
+            <button id="stage-matrix-btn" class="wx-hdr-btn alma-hdr-btn stage-matrix-btn" type="button" title="${tHtml("返回账号矩阵总览")}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="7" rx="3.5"/><rect x="3" y="14" width="7" height="7" rx="3.5"/><path d="M14.5 14.5h6v6h-6z"/></svg><span>${tHtml("矩阵")}</span></button>
             <button id="stage-theme-toggle-btn" class="wx-hdr-btn icon-only alma-hdr-btn" type="button" title="${tHtml("外观主题：{0}（点击切换）", themeLabel(themeMode))}" data-theme-mode="${escapeHtml(themeMode)}">${themeIcon(themeMode)}</button>
             <button id="stage-research-btn" class="wx-hdr-btn alma-hdr-btn stage-research-btn" type="button" title="${tHtml("查看界面调研依据")}">${tHtml("调研依据")}</button>
             <button class="wx-hdr-btn icon-only alma-hdr-btn ${showBuiltinBrowser ? "active" : ""}" data-open-builtin-browser="1" type="button" title="${tHtml("开启/收起右侧共享内置浏览器 ({0})", state.platform === "macos" ? "⌘\\" : "Ctrl+\\")}" aria-label="${tHtml("内置浏览器")}">${ICON_GLOBE}</button>
@@ -5112,10 +5163,12 @@ async function setModal(
     modalInnerScrollTops = {};
   }
   modal = next;
-  if (wasActive !== isActive) {
+  const deckRaised = desktopStageDeck === "matrix" && !isMobilePlatform(statePlatformFallback());
+  const wantBackendModalActive = isActive || deckRaised;
+  if (wasActive !== isActive || (next.kind === "none" && deckRaised)) {
     try {
       const reply = await invoke<AccountSwitchReply>("set_modal_active", {
-        active: isActive,
+        active: wantBackendModalActive,
         groupChatsVersion: snapshot?.groupChatsVersion,
         cueDirectChatsVersion: snapshot?.cueDirectChats ? snapshot.cueDirectChatsVersion : undefined,
       });
@@ -5177,6 +5230,13 @@ async function callCommand(
       builtinBrowserOpen = false;
       lastBuiltinBrowserLayoutKey = "";
       syncBuiltinBrowserLayoutToBackend(true);
+    }
+    if (desktopStageDeck === "matrix" && snapshot && !isMobilePlatform(snapshot.platform)) {
+      desktopStageDeck = "session";
+      try {
+        await invoke("set_modal_active", { active: false });
+      } catch {
+      }
     }
     const myGen = ++navSwitchGen;
     const targetIsAlreadyWarm =
@@ -7791,6 +7851,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           ${directEnvCapsuleHtml}
         </div>
         <div class="group-header-actions cue-direct-actions alma-topbar-actions">
+          <button id="stage-matrix-btn" class="wx-hdr-btn alma-hdr-btn stage-matrix-btn" type="button" title="${tHtml("返回账号矩阵总览")}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="7" rx="3.5"/><rect x="3" y="14" width="7" height="7" rx="3.5"/><path d="M14.5 14.5h6v6h-6z"/></svg><span>${tHtml("矩阵")}</span></button>
           <button id="stage-theme-toggle-btn" class="wx-hdr-btn icon-only alma-hdr-btn" type="button" title="${tHtml("外观主题：{0}（点击切换）", themeLabel(themeMode))}" data-theme-mode="${escapeHtml(themeMode)}">${themeIcon(themeMode)}</button>
           <button id="stage-research-btn" class="wx-hdr-btn alma-hdr-btn stage-research-btn" type="button" title="${tHtml("查看界面调研依据")}">${tHtml("调研依据")}</button>
           <button class="wx-hdr-btn icon-only alma-hdr-btn" data-open-builtin-browser="1" type="button" title="${tHtml("打开内置分屏浏览器，边聊天边让 AI 操控网页")}" aria-label="${tHtml("内置浏览器")}">${ICON_GLOBE}</button>
@@ -10024,6 +10085,11 @@ function restoreMatrixScroll(scrollTop: number): void {
   });
 }
 
+function matrixCtxIsCurrent(ctx: Extract<ModalMode, { kind: "matrix" }>): boolean {
+  if (modal.kind === "matrix") return modal === ctx;
+  return desktopStageDeck === "matrix" && matrixDeckState === ctx;
+}
+
 async function matrixScanAccounts(
   cur: Extract<ModalMode, { kind: "matrix" }>,
   keys: Array<{ providerId: string; uuid: string }>
@@ -10040,7 +10106,7 @@ async function matrixScanAccounts(
   restoreMatrixScroll(scrollTop);
   const errors: string[] = [];
   for (const target of keys) {
-    if (modal !== cur) return;
+    if (!matrixCtxIsCurrent(cur)) return;
     cur.scanningKey = `${target.providerId}:${target.uuid}`;
     render();
     restoreMatrixScroll(scrollTop);
@@ -10059,12 +10125,12 @@ async function matrixScanAccounts(
       errors.push(`${label}: ${redactProxyCredentialsInText(String(err))}`);
     }
     cur.scanningDone = (cur.scanningDone ?? 0) + 1;
-    if (modal === cur) {
+    if (matrixCtxIsCurrent(cur)) {
       render();
       restoreMatrixScroll(scrollTop);
     }
   }
-  if (modal !== cur) return;
+  if (!matrixCtxIsCurrent(cur)) return;
   cur.scanningKey = null;
   cur.scanning = false;
   cur.error = errors.length ? errors.join("\n") : null;
@@ -10109,7 +10175,7 @@ async function matrixAlignAccounts(
   const errors: string[] = [];
   let aligned = 0;
   for (const target of targets) {
-    if (modal !== cur) return;
+    if (!matrixCtxIsCurrent(cur)) return;
     try {
       const nextState = await invoke<ManagerSnapshot>("apply_account_environment_alignment", {
         providerId: target.providerId,
@@ -10122,12 +10188,12 @@ async function matrixAlignAccounts(
       errors.push(redactProxyCredentialsInText(String(err)));
     }
     cur.aligningDone = (cur.aligningDone ?? 0) + 1;
-    if (modal === cur) {
+    if (matrixCtxIsCurrent(cur)) {
       render();
       restoreMatrixScroll(scrollTop);
     }
   }
-  if (modal !== cur) return;
+  if (!matrixCtxIsCurrent(cur)) return;
   cur.aligning = false;
   cur.error = errors.length ? errors.join("\n") : null;
   cur.lastAction = t("已对齐 {0} 个账号的时区与语言", aligned);
@@ -10135,9 +10201,39 @@ async function matrixAlignAccounts(
   restoreMatrixScroll(scrollTop);
 }
 
-function openMatrixConsole(): Promise<void> {
-  if (modal.kind !== "none") return Promise.resolve();
-  return setModal({ kind: "matrix", filter: "all", query: "" });
+async function openMatrixConsole(): Promise<void> {
+  if (modal.kind !== "none" || !snapshot || isMobilePlatform(snapshot.platform)) return;
+  if (desktopStageDeck === "matrix" && desktopTab === "chats") {
+    rerenderPreservingScroll();
+    return;
+  }
+  desktopTab = "chats";
+  desktopStageDeck = "matrix";
+  render();
+  try {
+    await invoke("set_modal_active", {
+      active: true,
+      groupChatsVersion: snapshot.groupChatsVersion,
+      cueDirectChatsVersion: snapshot.cueDirectChats ? snapshot.cueDirectChatsVersion : undefined,
+    });
+  } catch {
+  }
+}
+
+async function closeMatrixDeckToSession(): Promise<void> {
+  if (modal.kind !== "none" || desktopStageDeck !== "matrix") return;
+  desktopStageDeck = "session";
+  if (snapshot && !isMobilePlatform(snapshot.platform)) {
+    try {
+      await invoke("set_modal_active", {
+        active: false,
+        groupChatsVersion: snapshot.groupChatsVersion,
+        cueDirectChatsVersion: snapshot.cueDirectChats ? snapshot.cueDirectChatsVersion : undefined,
+      });
+    } catch {
+    }
+  }
+  rerenderPreservingScroll();
 }
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
@@ -10201,6 +10297,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   const openAccountSession = async (targetPid: ProviderId, uuid: string) => {
     if (modal.kind !== "none" || state.conflicts.length > 0) return;
+    if (desktopStageDeck === "matrix" && !isMobilePlatform(state.platform)) {
+      desktopStageDeck = "session";
+      try {
+        await invoke("set_modal_active", { active: false });
+      } catch {
+      }
+    }
     clearUnreadForTarget(unreadKeyForAccount(targetPid, uuid));
     directTopicsOpen = false;
     if (
@@ -16539,81 +16642,92 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
-  // ---- 账号矩阵运营台 ----
-  document.querySelector("#alma-matrix-btn")?.addEventListener("click", () => {
-    void openMatrixConsole();
+  // ---- 账号矩阵运营台（默认内联主舞台）----
+  document.querySelectorAll<HTMLElement>("#alma-matrix-btn, #alma-matrix-strip, #stage-matrix-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      void openMatrixConsole();
+    });
   });
-  document.querySelector("#alma-matrix-strip")?.addEventListener("click", () => {
-    void openMatrixConsole();
-  });
-  if (modal.kind === "matrix") {
-    const matrixModal = modal;
+  const activeMatrixCtx: Extract<ModalMode, { kind: "matrix" }> | null =
+    modal.kind === "matrix"
+      ? modal
+      : desktopStageDeck === "matrix"
+        ? matrixDeckState
+        : null;
+  if (activeMatrixCtx) {
+    const matrixCtx = activeMatrixCtx;
     document.querySelector("#matrix-close-btn")?.addEventListener("click", async () => {
-      if (modal !== matrixModal) return;
-      await setModal({ kind: "none" });
+      if (!matrixCtxIsCurrent(matrixCtx)) return;
+      if (modal.kind === "matrix") {
+        if (modal.scanning || modal.aligning) return;
+        await setModal({ kind: "none" });
+      } else {
+        await closeMatrixDeckToSession();
+      }
     });
     document.querySelectorAll<HTMLElement>("[data-matrix-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (modal !== matrixModal || modal.scanning || modal.aligning) return;
+        if (!matrixCtxIsCurrent(matrixCtx) || matrixCtx.scanning || matrixCtx.aligning) return;
         const next = btn.dataset.matrixFilter as MatrixFilter | undefined;
         if (!next) return;
-        modal.filter = next;
-        modal.error = null;
+        matrixCtx.filter = next;
+        matrixCtx.error = null;
         const scrollTop = matrixScrollTopFromDom();
         render();
         restoreMatrixScroll(scrollTop);
       });
     });
     document.querySelector<HTMLInputElement>("#matrix-search-input")?.addEventListener("input", (ev) => {
-      if (modal !== matrixModal) return;
-      matrixModal.query = (ev.currentTarget as HTMLInputElement).value;
+      if (!matrixCtxIsCurrent(matrixCtx)) return;
+      matrixCtx.query = (ev.currentTarget as HTMLInputElement).value;
       const scrollTop = matrixScrollTopFromDom();
       render();
       restoreMatrixScroll(scrollTop);
     });
     document.querySelector<HTMLInputElement>("#matrix-search-input")?.addEventListener("keydown", async (ev) => {
       if (ev.key === "Escape" && !ev.isComposing) {
-        if (modal !== matrixModal || matrixModal.scanning || matrixModal.aligning) return;
+        if (!matrixCtxIsCurrent(matrixCtx) || matrixCtx.scanning || matrixCtx.aligning) return;
         ev.preventDefault();
         ev.stopPropagation();
-        await setModal({ kind: "none" });
+        if (modal.kind === "matrix") await setModal({ kind: "none" });
+        else await closeMatrixDeckToSession();
       }
     });
     document.querySelector("#matrix-rescan-all-btn")?.addEventListener("click", () => {
-      if (modal !== matrixModal || !snapshot) return;
+      if (!matrixCtxIsCurrent(matrixCtx) || !snapshot) return;
       const targets = snapshot.accounts
         .filter((a) => a.authState === "authenticated")
         .map((a) => ({ providerId: a.providerId, uuid: a.uuid }));
       if (targets.length === 0) {
-        matrixModal.lastAction = t("没有已登录的账号可体检");
+        matrixCtx.lastAction = t("没有已登录的账号可体检");
         render();
         return;
       }
-      void matrixScanAccounts(matrixModal, targets);
+      void matrixScanAccounts(matrixCtx, targets);
     });
     document.querySelector("#matrix-align-all-btn")?.addEventListener("click", () => {
-      if (modal !== matrixModal) return;
-      void matrixAlignAccounts(matrixModal, null);
+      if (!matrixCtxIsCurrent(matrixCtx)) return;
+      void matrixAlignAccounts(matrixCtx, null);
     });
     document.querySelectorAll<HTMLElement>("[data-matrix-scan-account]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (modal !== matrixModal || modal.scanning || modal.aligning) return;
+        if (!matrixCtxIsCurrent(matrixCtx) || matrixCtx.scanning || matrixCtx.aligning) return;
         const [providerId, uuid] = (btn.dataset.matrixScanAccount ?? "").split("|");
         if (!providerId || !uuid) return;
-        void matrixScanAccounts(matrixModal, [{ providerId, uuid }]);
+        void matrixScanAccounts(matrixCtx, [{ providerId, uuid }]);
       });
     });
     document.querySelectorAll<HTMLElement>("[data-matrix-align-account]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (modal !== matrixModal || modal.scanning || modal.aligning) return;
+        if (!matrixCtxIsCurrent(matrixCtx) || matrixCtx.scanning || matrixCtx.aligning) return;
         const [providerId, uuid] = (btn.dataset.matrixAlignAccount ?? "").split("|");
         if (!providerId || !uuid) return;
-        void matrixAlignAccounts(matrixModal, [{ providerId, uuid }]);
+        void matrixAlignAccounts(matrixCtx, [{ providerId, uuid }]);
       });
     });
     document.querySelectorAll<HTMLElement>("[data-matrix-open-settings]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        if (modal !== matrixModal || modal.scanning || modal.aligning) return;
+        if (!matrixCtxIsCurrent(matrixCtx) || matrixCtx.scanning || matrixCtx.aligning) return;
         const [providerId, uuid] = (btn.dataset.matrixOpenSettings ?? "").split("|");
         if (!providerId || !uuid) return;
         const acc = state.accounts.find((a) => a.providerId === providerId && a.uuid === uuid);
@@ -16623,14 +16737,51 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
     document.querySelectorAll<HTMLElement>("[data-matrix-select-account]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        if (modal !== matrixModal || modal.scanning || modal.aligning) return;
+        if (!matrixCtxIsCurrent(matrixCtx) || matrixCtx.scanning || matrixCtx.aligning) return;
         const [providerId, uuid] = (btn.dataset.matrixSelectAccount ?? "").split("|");
         if (!providerId || !uuid) return;
-        await setModal({ kind: "none" });
+        if (modal.kind === "matrix") await setModal({ kind: "none" });
         await openAccountSession(providerId as ProviderId, uuid);
       });
     });
   }
+  // ---- 右侧环境舱快捷操作 ----
+  document.querySelectorAll<HTMLElement>("[data-cockpit-action]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (btn.dataset.cockpitBusy === "1") return;
+      const action = btn.dataset.cockpitAction;
+      const pid = btn.dataset.providerId as ProviderId | undefined;
+      const uuid = btn.dataset.cockpitUuid;
+      if (!action || !pid || !uuid) return;
+      if (action === "settings") {
+        const acc = state.accounts.find((a) => a.providerId === pid && a.uuid === uuid);
+        if (acc) await setModal(buildRenameModalDraft(acc));
+        return;
+      }
+      btn.dataset.cockpitBusy = "1";
+      btn.setAttribute("disabled", "disabled");
+      try {
+        if (action === "scan") {
+          const res = await invoke<AccountEnvironmentResponse>("detect_account_environment", {
+            providerId: pid,
+            uuid,
+          });
+          snapshot = res.snapshot;
+          syncViewModeFromSnapshot(snapshot);
+        } else if (action === "align") {
+          snapshot = await invoke<ManagerSnapshot>("apply_account_environment_alignment", {
+            providerId: pid,
+            uuid,
+          });
+          syncViewModeFromSnapshot(snapshot);
+        }
+        render();
+      } catch (err) {
+        showInlineNotice(redactProxyCredentialsInText(String(err)));
+        render();
+      }
+    });
+  });
   document.querySelectorAll<HTMLElement>("[data-account-proxy-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "rename" || modal.saving || modal.proxyTesting) return;
@@ -20999,6 +21150,14 @@ async function bootstrap(): Promise<void> {
         return;
       }
     }
+    if (ev.key === "Escape" && modal.kind === "none" && desktopStageDeck === "matrix") {
+      const targetEl = ev.target instanceof HTMLElement ? ev.target : null;
+      if (!targetEl || !["INPUT", "TEXTAREA", "SELECT"].includes(targetEl.tagName)) {
+        ev.preventDefault();
+        void closeMatrixDeckToSession();
+        return;
+      }
+    }
     if (ev.key === "Escape" && activeRoutePicker) {
       ev.preventDefault();
       closeRoutePicker();
@@ -21223,6 +21382,24 @@ async function bootstrap(): Promise<void> {
   });
   render();
   syncDesktopLeftPaneWidthToBackend(true);
+  if (snapshot && !isMobilePlatform(snapshot.platform)) {
+    void (async () => {
+      try {
+        await invoke("set_desktop_drawer_open", { open: desktopDrawerOpen });
+      } catch {
+      }
+      try {
+        if (desktopStageDeck === "matrix") {
+          await invoke("set_modal_active", {
+            active: true,
+            groupChatsVersion: snapshot?.groupChatsVersion,
+            cueDirectChatsVersion: snapshot?.cueDirectChats ? snapshot.cueDirectChatsVersion : undefined,
+          });
+        }
+      } catch {
+      }
+    })();
+  }
   scheduleDesktopLayoutSyncAfterZoom();
   let lastDesktopDrawerEligible = canShowDesktopDrawer();
   let layoutResizeRafId: number | null = null;
