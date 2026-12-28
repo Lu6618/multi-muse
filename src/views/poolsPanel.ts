@@ -19,7 +19,7 @@ import {
   sidebarAccountName,
   supportsAccountProxy,
 } from "../utils/accountHelpers";
-import { isDesktopOnlyRoute, renderRoutePickerTrigger } from "./routePicker";
+import { getPoolNodeLatency, isDesktopOnlyRoute, renderRoutePickerTrigger } from "./routePicker";
 
 export function routeStatusText(
   state: ManagerSnapshot, acc: AccountRecord, result: { ok: boolean; latencyMs?: number | null; targetBlocked?: boolean } | undefined,
@@ -353,6 +353,12 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                   const bound = boundCountByPool.get(pool.id) ?? [];
                   const subCount = (pool.subscriptionNodes ?? []).filter((n) => n.enabled && !n.unsupported).length;
                   const totalNodes = pool.proxies.length + subCount;
+                  const usableSubs = (pool.subscriptionNodes ?? []).filter((n) => {
+                    if (!n.enabled || n.unsupported) return false;
+                    const lat = getPoolNodeLatency(nodeLatencyMap, pool.id, n.id);
+                    return !lat || (lat.ok && !lat.targetBlocked);
+                  }).length;
+                  const usableNodes = pool.proxies.length + usableSubs;
                   const isSpeedTesting = testingPoolId === pool.id;
                   const isRefreshingSub = refreshingSubPoolId === pool.id;
                   return `
@@ -373,6 +379,8 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                       <div class="wx-pool-meta">
                         <span>${escapeHtml(pool.timezone || t("跟随系统"))}</span>
                         <span>${tHtml("{0} 账号", bound.length)}</span>
+                        <span title="${tHtml("节点延迟与可用状态：可用 {0} / 共 {1}", usableNodes, totalNodes)}">${tHtml("可用 {0}/{1}", usableNodes, totalNodes)}</span>
+                        <button class="wx-pool-ipv6-pill ${pool.ipv6Enabled ? "is-on" : ""}" data-pool-toggle-ipv6="${escapeHtml(pool.id)}" type="button" title="${tHtml("IPv6 路由开关（默认关闭：仅 IPv4 出站）")}">${pool.ipv6Enabled ? tHtml("IPv6 开") : tHtml("IPv6 关")}</button>
                       </div>
                       ${
                         bound.length > 0

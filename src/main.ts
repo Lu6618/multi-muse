@@ -89,6 +89,17 @@ import {
 } from "./views/workbenchUx";
 import { renderGroupsPanel } from "./views/groupsPanel";
 import { renderPoolsPanel, routeStatusText } from "./views/poolsPanel";
+import { renderAccountSettingsDrawerHtml } from "./views/accountSettingsDrawer";
+import {
+  accountExitCapsule,
+  accountProxyMode,
+  exitRegionFull,
+  formatTagsInput,
+  isProxyProbePass,
+  normalizeAccountColor,
+  parseTagsInput,
+  proxyDraftSignature,
+} from "./utils/accountEnvironment";
 import { buildDirectHandoverContext } from "./utils/handover";
 import { AccountRouteChecks, canRestoreRoute, proxyHealthKey, routeChoice, sameAccountRoute, type RouteChoice } from "./utils/routeChecks";
 import {
@@ -248,6 +259,8 @@ import type {
   AccountKey,
   AccountMetaPatchEvent,
   AccountRecord,
+  AccountWorkspacePatch,
+  AccountEnvironmentResponse,
   AccountUsageMetricsSummary,
   AiReplyNotificationPayload,
   AppDiagnostics,
@@ -4533,9 +4546,17 @@ function renderDesktopStageArea(
                     : ""
             }
             ${routeLabel ? `<span class="wx-stage-route-pill" title="${escapeHtml(routeTitle)}">${escapeHtml(routeLabel)}</span>` : ""}
+            ${(() => {
+              const exitCap = accountExitCapsule(displayAcc);
+              if (!exitCap) return "";
+              const exitTone = displayAcc.exitIp ? "ok" : "unknown";
+              return `<button class="alma-env-capsule ${exitTone}" data-open-account-settings="1" data-provider-id="${escapeHtml(displayAcc.providerId)}" data-settings-uuid="${escapeHtml(displayAcc.uuid)}" type="button" title="${tHtml("紧凑环境胶囊：{0}（点击打开账号设置）", exitCap.text)}"><span class="alma-env-capsule-dot" aria-hidden="true"></span><span class="alma-env-capsule-text">${escapeHtml(exitCap.text)}</span></button>`;
+            })()}
           </div>
           ${recoveryPillHtml}
           <div class="wx-stage-actions alma-topbar-actions">
+            <button id="stage-theme-toggle-btn" class="wx-hdr-btn icon-only alma-hdr-btn" type="button" title="${tHtml("外观主题：{0}（点击切换）", themeLabel(themeMode))}" data-theme-mode="${escapeHtml(themeMode)}">${themeIcon(themeMode)}</button>
+            <button id="stage-research-btn" class="wx-hdr-btn alma-hdr-btn stage-research-btn" type="button" title="${tHtml("查看界面调研依据")}">${tHtml("调研依据")}</button>
             <button class="wx-hdr-btn icon-only alma-hdr-btn ${showBuiltinBrowser ? "active" : ""}" data-open-builtin-browser="1" type="button" title="${tHtml("开启/收起右侧共享内置浏览器 ({0})", state.platform === "macos" ? "⌘\\" : "Ctrl+\\")}" aria-label="${tHtml("内置浏览器")}">${ICON_GLOBE}</button>
             <button class="wx-hdr-btn icon-only alma-hdr-btn" data-provider-id="${escapeHtml(displayAcc.providerId)}" data-reload-uuid="${escapeHtml(displayAcc.uuid)}" type="button" title="${tHtml("刷新网页")}">${ICON_REFRESH}</button>
             <button id="desktop-drawer-toggle-btn" class="wx-hdr-btn icon-only alma-hdr-btn ${drawerOpen && !showBuiltinBrowser ? "active" : ""}" type="button" title="${drawerOpen && !showBuiltinBrowser ? t("收起详情面板") : t("展开详情面板")}">${ICON_MORE_DOTS}</button>
@@ -5871,7 +5892,89 @@ function renderLazyModalPlaceholder(kind: ModalMode["kind"], loader: () => Promi
   return `<div class="${modalOverlayClass()}" role="dialog" aria-modal="true"><div class="modal-card"><div class="modal-hint">${tHtml("加载中...")}</div></div></div>`;
 }
 
+function buildRenameModalDraft(acc: AccountRecord): Extract<ModalMode, { kind: "rename" }> {
+  const mode = accountProxyMode(acc);
+  return {
+    kind: "rename",
+    account: acc,
+    draft: acc.autoAlias ? "" : acc.alias,
+    proxyDraft: acc.proxyUrl ?? "",
+    proxyViaRelayDraft: Boolean(acc.proxyViaRelay),
+    proxyPoolIdDraft: acc.proxyPoolId ?? "",
+    proxyPoolNodeIdDraft: acc.proxyPoolNodeId ?? "",
+    timezoneDraft: acc.timezone ?? "",
+    localeDraft: acc.locale ?? "",
+    cookieDraft: "",
+    proxyModeDraft: mode,
+    tagsDraft: formatTagsInput(acc.tags ?? []),
+    colorDraft: acc.color ?? "",
+    proxyAutoAlignDraft: Boolean(acc.proxyAutoAlign),
+    proxyDnsRemoteDraft: acc.proxyDnsRemote ?? true,
+    proxyBlockIpv6Draft: acc.proxyBlockIpv6 ?? true,
+    webrtcGuardDraft: acc.webrtcGuard ?? mode !== "system",
+    proxyTestedOk: false,
+    proxyTestedSignature: null,
+    proxyProbeToken: null,
+    envReport: null,
+    envTesting: false,
+    envError: null,
+    envAligning: false,
+    envResetting: false,
+    lightweightChat: Boolean(acc.lightweightChat),
+    keepReady: Boolean(acc.keepReady),
+  };
+}
+
+function invalidateRenameProxyTest(m: Extract<ModalMode, { kind: "rename" }>): void {
+  m.proxyTestResult = null;
+  m.proxyTestedOk = false;
+  m.proxyTestedSignature = null;
+  m.proxyProbeToken = null;
+}
+
+function currentRenameProxySignature(m: Extract<ModalMode, { kind: "rename" }>): string {
+  return proxyDraftSignature({
+    mode: m.proxyModeDraft ?? accountProxyMode(m.account),
+    proxyUrl: m.proxyDraft ?? "",
+    proxyPoolId: m.proxyPoolIdDraft ?? "",
+    proxyPoolNodeId: m.proxyPoolNodeIdDraft ?? "",
+    proxyViaRelay: Boolean(m.proxyViaRelayDraft),
+  });
+}
+
+async function runAccountEnvironmentDetect(
+  target: Extract<ModalMode, { kind: "rename" }>
+): Promise<void> {
+  if (target.envTesting) return;
+  target.envTesting = true;
+  target.envError = null;
+  render();
+  try {
+    const res = await invoke<AccountEnvironmentResponse>("detect_account_environment", {
+      providerId: target.account.providerId,
+      uuid: target.account.uuid,
+    });
+    snapshot = res.snapshot;
+    syncViewModeFromSnapshot(snapshot);
+    if (modal === target) {
+      target.envReport = res.report;
+      target.proxyAutoAlignDraft = res.report.autoAlign;
+      target.webrtcGuardDraft = res.report.webrtcGuard;
+      target.proxyBlockIpv6Draft = res.report.blockIpv6;
+      target.proxyDnsRemoteDraft = res.report.dnsRemote;
+      if (res.report.timezone) target.timezoneDraft = res.report.timezone;
+      if (res.report.locale) target["localeDraft"] = res.report.locale;
+    }
+  } catch (err) {
+    if (modal === target) target.envError = String(err);
+  } finally {
+    target.envTesting = false;
+    if (modal === target) render();
+  }
+}
+
 function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
+  const modeTarget = modal.kind === "rename" ? modal.account : undefined;
   if (modal.kind === "none") return "";
   if (modal.kind === "update") {
     return renderUpdateModal();
@@ -5912,7 +6015,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       updateChecking: updateState.checking,
     });
   }
-  if (modal.kind === "add" || modal.kind === "rename") {
+  if (modal.kind === "add") {
     if (!loadedExtraModals) {
       const mKind = modal.kind;
       return renderLazyModalPlaceholder(mKind, async () => {
@@ -5920,9 +6023,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         if (modal.kind === mKind) render();
       });
     }
-    // 「连接模式」单号开关：仅编辑弹窗 + 真正支持网页 ↔ 原生切换的平台（Muse / Hark）渲染，
-    // add_account 不接受 lightweightChat，建号弹窗不渲染以免空操作。
-    const modeTarget = modal.kind === "rename" ? modal.account : undefined;
     return loadedExtraModals.renderAddRenameModalHtml(
       state,
       modal,
@@ -5930,12 +6030,20 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       modalOverlayClass(),
       poolsNodeLatencyMap,
       {
-        supportsLightweightChat: accountSupportsDualStage(modeTarget),
+        supportsLightweightChat: false,
         lightweightChat: Boolean(modal.lightweightChat),
-        // 同平台同出口冲突：按当前草稿（手动代理 / 代理池节点）实时计算，有冲突时在代理配置下方渲染琥珀提示条。
         sameExitConflict: findModalSameExitConflicts(state, modal),
       }
     );
+  }
+  if (modal.kind === "rename") {
+    // 账号设置抽屉：基本资料 / 代理三模式 / 环境实测 / 登录态。
+    return renderAccountSettingsDrawerHtml(state, modal, provider, modalOverlayClass(), {
+      poolsNodeLatencyMap,
+      supportsLightweightChat: accountSupportsDualStage(modeTarget),
+      lightweightChat: Boolean(modal.lightweightChat),
+      proxyRotating: Boolean(modal.proxyRotating),
+    });
   }
   if (modal.kind === "group") {
     if (!loadedGroupModals) {
@@ -6063,6 +6171,38 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     return `
       <div class="${modalOverlayClass()} ${directOverlay}" role="dialog" aria-modal="true">
         ${renderNativeDirectStageCard(state, accProvider, acc, true)}
+      </div>
+    `;
+  }
+  if (modal.kind === "research") {
+    const rows: Array<[string, string, string]> = [
+      ["叠号", "ldjx7/multi-agent-account-manager", "多账号矩阵的账号列与代理状态可视"],
+      ["Muse Launcher", "seekstars306/muse-launcher", "账号切换器 / 快捷启动与状态标识"],
+      ["MuseChrome", "xiaoyaodev/musechrome", "每账号独立环境与指纹隔离"],
+      ["Muse Panel", "xiezhaoye/muse-panel", "代理节点与线路池治理面板"],
+      ["MuseDuo", "—", "双账号并排对比与额度信息"],
+      ["Muse Team Desktop", "—", "群组协同与团队工作台"],
+    ];
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card muse-research-card">
+          <div class="modal-title">${tHtml("界面调研依据")}</div>
+          <div class="modal-desc">${tHtml("以账号为中心的 Muse 多账号工作台参考的公开产品与取舍：极窄导航 rail + 左侧账号列 + 主舞台 + 账号设置抽屉；不采用收件箱 / 项目 / 成果库 / 连接四入口。")}</div>
+          <div class="muse-research-list">
+            ${rows
+              .map(
+                ([name, repo, note]) => `
+              <div class="muse-research-item">
+                <div class="muse-research-name">${escapeHtml(name)}<span class="muse-research-repo">${escapeHtml(repo)}</span></div>
+                <div class="muse-research-note">${tHtml(note)}</div>
+              </div>`
+              )
+              .join("")}
+          </div>
+          <div class="modal-footer">
+            <button class="btn primary" data-modal-close="1" type="button">${tHtml("知道了")}</button>
+          </div>
+        </div>
       </div>
     `;
   }
@@ -6346,6 +6486,21 @@ function renderAccountRowHtml(
   const timezoneBadgeHtml = acc.timezone
     ? `<span class="proxy-pill tz-pill" title="${tHtml("时区：{0}", acc.timezone)}">${escapeHtml(shortTimezone)}</span>`
     : "";
+  const exitCapsuleForRow = accountExitCapsule(acc);
+  const exitBadgeHtml = exitCapsuleForRow
+    ? `<span class="proxy-pill exit-region-pill" title="${escapeHtml(t("出口地区：{0}", exitRegionFull(acc.exitRegion ?? "") + (acc.exitIp ? ` (${acc.exitIp})` : "")))}">${escapeHtml(exitCapsuleForRow.region || exitCapsuleForRow.ip)}</span>`
+    : "";
+  const rowPresence = resolveAccountPresence(state, acc);
+  const rowQuotaSummary =
+    isLoggedOut || hasPageError ? null : buildSidebarQuotaSummary(acc, rowPresence, quotaState);
+  const rowQuotaHtml =
+    rowQuotaSummary && typeof rowQuotaSummary.remainingPct === "number"
+      ? `<div class="account-row-quota ${rowQuotaSummary.tone}" title="${escapeHtml(rowQuotaSummary.title)}">
+           <span class="account-row-quota-track"><span class="account-row-quota-fill" style="width:${Math.max(0, Math.min(100, rowQuotaSummary.remainingPct))}%"></span></span>
+           <span class="account-row-quota-pct">${escapeHtml(rowQuotaSummary.narrowText)}</span>
+           ${rowQuotaSummary.resetText ? `<span class="account-row-quota-reset">${escapeHtml(rowQuotaSummary.resetText)}</span>` : ""}
+         </div>`
+      : "";
   const alertBadgeHtml = switching
     ? `<span class="loading-status-badge">${tHtml("加载中…")}</span>`
     : isLoggedOut
@@ -6423,7 +6578,7 @@ function renderAccountRowHtml(
     acc.alias === "已登录账号";
 
   return `
-    <div class="${rowClass}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" ${!isMobile && canReorder ? `draggable="true"` : ""}>
+    <div class="${rowClass}"${acc.color ? ` style="--account-color:${escapeHtml(acc.color)}"` : ""} data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" ${!isMobile && canReorder ? `draggable="true"` : ""}>
       <div class="account-header">
         <div class="avatar-wrap">
           ${avatarNodeHtml}
@@ -6440,11 +6595,12 @@ function renderAccountRowHtml(
             })()}
             ${(acc.providerId === "hark" || acc.providerId === "muse" || acc.providerId === "dot") && acc.lightweightChat ? `<span class="proxy-badge lightweight-pill" title="${tHtml("已开启原生轻量单聊")}">${tHtml("轻量")}</span>` : ""}
             ${shortcutHint}
-            ${timezoneBadgeHtml}
+            ${exitBadgeHtml || timezoneBadgeHtml}
             ${alertBadgeHtml}
           </div>
           ${showManualAliasHint ? `<div class="alias-manual-hint"><span>${tHtml("未获取到邮箱")}</span><button class="inline-rename-link" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("手动改名")}</button></div>` : ""}
           ${compactSubHtml}
+          ${rowQuotaHtml}
           ${!hasDetail && !isLoggedOut && !hasPageError && !switching && cookieInfo ? `<div class="cookie-expiry-line inline ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.shortText)}</span></div>` : ""}
         </div>
         <div class="row-ops">
@@ -6465,7 +6621,7 @@ function renderAccountRowHtml(
               <span class="copy-cookie-icon" aria-hidden="true"></span>
             </button>
           ` : ""}
-          <button class="action-icon-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("账号设置")}" type="button">${ICON_EDIT}</button>
+          <button class="action-icon-btn account-row-gear-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("账号设置")}" aria-label="${tHtml("账号设置")}" type="button">${ICON_SETTINGS}</button>
           <button class="action-icon-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("从本机移除")}" type="button">${ICON_TRASH}</button>
         </div>
       </div>
@@ -7597,6 +7753,13 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
     const prov = state.providers.find((p) => p.id === cfg.providerId);
     return prov ? localizeProviderShortName(prov) : cfg.providerId;
   })();
+  const directAccount = state.accounts.find(
+    (a) => a.providerId === cfg.providerId && a.uuid === cfg.uuid
+  );
+  const directExitCap = accountExitCapsule(directAccount ?? null);
+  const directEnvCapsuleHtml = directExitCap
+    ? `<button class="alma-env-capsule ${directAccount?.exitIp ? "ok" : "unknown"}" data-open-account-settings="1" data-provider-id="${escapeHtml(cfg.providerId)}" data-settings-uuid="${escapeHtml(cfg.uuid)}" type="button" title="${tHtml("紧凑环境胶囊：{0}（点击打开账号设置）", directExitCap.text)}"><span class="alma-env-capsule-dot" aria-hidden="true"></span><span class="alma-env-capsule-text">${escapeHtml(directExitCap.text)}</span></button>`
+    : "";
   const headerHtml =
     isDesktopShell
       ? `
@@ -7607,8 +7770,11 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           ${renderAlmaCrumb(crumbRoot, cfg.displayName, "cue-direct-name alma-crumb-leaf", cfg.displayName)}
           ${cfg.modeSegHtml ?? cfg.badgeHtml}
           ${cfg.quotaPillHtml ?? ""}
+          ${directEnvCapsuleHtml}
         </div>
         <div class="group-header-actions cue-direct-actions alma-topbar-actions">
+          <button id="stage-theme-toggle-btn" class="wx-hdr-btn icon-only alma-hdr-btn" type="button" title="${tHtml("外观主题：{0}（点击切换）", themeLabel(themeMode))}" data-theme-mode="${escapeHtml(themeMode)}">${themeIcon(themeMode)}</button>
+          <button id="stage-research-btn" class="wx-hdr-btn alma-hdr-btn stage-research-btn" type="button" title="${tHtml("查看界面调研依据")}">${tHtml("调研依据")}</button>
           <button class="wx-hdr-btn icon-only alma-hdr-btn" data-open-builtin-browser="1" type="button" title="${tHtml("打开内置分屏浏览器，边聊天边让 AI 操控网页")}" aria-label="${tHtml("内置浏览器")}">${ICON_GLOBE}</button>
           <button id="direct-search-toggle-btn" class="wx-hdr-btn icon-only alma-hdr-btn ${directSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索当前对话")}">${ICON_SEARCH}</button>
           <button id="direct-export-md-btn" class="wx-hdr-btn icon-only alma-hdr-btn" type="button" title="${tHtml("导出为 Markdown")}" ${allMessages.length === 0 ? "disabled" : ""}>${ICON_EXPORT}</button>
@@ -9752,6 +9918,85 @@ function refreshActiveQuotaHover(): void {
   }
 }
 
+async function saveRenameAccountDrawer(
+  m: Extract<ModalMode, { kind: "rename" }>,
+  raw: {
+    alias: string;
+    timezone: string;
+    locale: string;
+    supportsProxy: boolean;
+    proxyPoolId?: string;
+    proxyPoolNodeId?: string;
+    proxyUrl?: string;
+    proxyViaRelay?: boolean;
+  }
+): Promise<boolean> {
+  const mode: "pool" | "manual" | "system" = raw.supportsProxy
+    ? (m.proxyModeDraft ?? accountProxyMode(m.account))
+    : "system";
+  const signature = currentRenameProxySignature(m);
+  const probePassed =
+    Boolean(m.proxyTestedOk) &&
+    m.proxyTestedSignature === signature &&
+    isProxyProbePass(m.proxyTestResult);
+  const savedAcc = m.account;
+  const savedSig = proxyDraftSignature({
+    mode: accountProxyMode(savedAcc),
+    proxyUrl: savedAcc.proxyUrl ?? "",
+    proxyPoolId: savedAcc.proxyPoolId ?? "",
+    proxyPoolNodeId: savedAcc.proxyPoolNodeId ?? "",
+    proxyViaRelay: Boolean(savedAcc.proxyViaRelay),
+  });
+  if (raw.supportsProxy && mode !== "system" && signature !== savedSig && !probePassed) {
+    m.error = "代理配置已变更，请先通过测活后再保存";
+    return false;
+  }
+  const poolId = (m.proxyPoolIdDraft ?? "").trim();
+  const nodeId = (m.proxyPoolNodeIdDraft ?? "").trim();
+  const manualUrl = (m.proxyDraft ?? "").trim();
+  const patch: AccountWorkspacePatch = {
+    alias: raw.alias || null,
+    tags: parseTagsInput(m.tagsDraft ?? ""),
+    color: m.colorDraft ?? "",
+    proxyMode: mode,
+    proxyPoolId: mode === "pool" ? poolId : "",
+    proxyPoolNodeId: mode === "pool" ? nodeId : "",
+    proxyUrl: mode === "manual" ? manualUrl : "",
+    proxyViaRelay: mode === "manual" ? Boolean(m.proxyViaRelayDraft) : false,
+    timezone: raw.timezone,
+    locale: raw.locale,
+    proxyAutoAlign: Boolean(m.proxyAutoAlignDraft),
+    proxyDnsRemote: m.proxyDnsRemoteDraft ?? true,
+    proxyBlockIpv6: m.proxyBlockIpv6Draft ?? true,
+    webrtcGuard: Boolean(m.webrtcGuardDraft),
+    proxyVerified: probePassed,
+    proxyProbeToken: m.proxyProbeToken ?? null,
+    keepReady: !isMobilePlatform(snapshot?.platform ?? statePlatformFallback()) ? Boolean(m.keepReady) : null,
+    lightweightChat:
+      m.account.providerId === "hark" ||
+      m.account.providerId === "muse" ||
+      m.account.providerId === "dot"
+        ? Boolean(m.lightweightChat)
+        : null,
+  };
+  try {
+    snapshot = await invoke<ManagerSnapshot>("save_account_workspace_settings", {
+      providerId: m.account.providerId,
+      uuid: m.account.uuid,
+      patch,
+    });
+    syncViewModeFromSnapshot(snapshot);
+    return true;
+  } catch (err) {
+    m.error = String(err);
+    return false;
+  }
+}
+
+function statePlatformFallback(): ManagerSnapshot["platform"] {
+  return snapshot?.platform ?? "macos";
+}
+
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const openSyncModal = async () => {
     if (modal.kind !== "none") return;
@@ -10143,6 +10388,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       subscriptionNodes: enabledNodes,
       bypassTun: existing?.bypassTun ?? true,
       dynamicRotating: existing?.dynamicRotating ?? false,
+      ipv6Enabled: existing?.ipv6Enabled ?? false,
     });
   };
 
@@ -10254,6 +10500,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         subscriptionNodes: existing?.subscriptionNodes ?? null,
         bypassTun: false,
         dynamicRotating: existing?.dynamicRotating ?? false,
+        ipv6Enabled: existing?.ipv6Enabled ?? false,
       });
       poolsSubMessage = {
         ok: true,
@@ -10401,6 +10648,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             subscriptionNodes: mergedNodes,
             bypassTun: pool.bypassTun ?? true,
             dynamicRotating: pool.dynamicRotating ?? false,
+            ipv6Enabled: Boolean(pool.ipv6Enabled),
           });
           poolsSubMessage = {
             ok: true,
@@ -10412,6 +10660,37 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       } finally {
         poolsRefreshingSubPoolId = null;
         rerenderPreservingScroll();
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-pool-toggle-ipv6]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const pid = btn.dataset.poolToggleIpv6;
+      if (!pid || !snapshot) return;
+      const pool = (snapshot.proxyPools ?? []).find((p) => p.id === pid);
+      if (!pool) return;
+      const boundKeys = snapshot.accounts
+        .filter((a) => a.proxyPoolId === pool.id)
+        .map((a) => ({ providerId: a.providerId, uuid: a.uuid }));
+      try {
+        snapshot = await invoke<ManagerSnapshot>("save_proxy_pool", {
+          id: pool.id,
+          name: pool.name,
+          rawProxies: pool.proxies,
+          timezone: pool.timezone ?? null,
+          accountKeys: boundKeys,
+          subscriptionUrl: pool.subscriptionUrl ?? null,
+          nodeFilter: pool.nodeFilter ?? null,
+          subscriptionNodes: pool.subscriptionNodes ?? null,
+          bypassTun: pool.bypassTun ?? true,
+          dynamicRotating: Boolean(pool.dynamicRotating),
+          ipv6Enabled: !pool.ipv6Enabled,
+        });
+        rerenderPreservingScroll();
+      } catch (err) {
+        showInlineNotice(redactProxyCredentialsInText(String(err)));
       }
     });
   });
@@ -13612,6 +13891,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       timezoneDraft: firstPool?.timezone ?? "",
       bypassTunDraft: firstPool?.bypassTun ?? true,
       dynamicRotatingDraft: Boolean(firstPool?.dynamicRotating),
+      ipv6EnabledDraft: Boolean(firstPool?.ipv6Enabled),
       selectedAccounts,
       sourceTab: defaultProxyPoolSourceTab(firstPool),
       subUrlDraft: firstPool?.subscriptionUrl ?? "",
@@ -13717,6 +13997,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           timezoneDraft: found.timezone ?? "",
           bypassTunDraft: found.bypassTun ?? true,
           dynamicRotatingDraft: Boolean(found.dynamicRotating),
+          ipv6EnabledDraft: Boolean(found.ipv6Enabled),
           selectedAccounts: state.accounts
             .filter((a) => a.proxyPoolId === found.id)
             .map((a) => ({ providerId: a.providerId, uuid: a.uuid })),
@@ -13745,6 +14026,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         timezoneDraft: "",
         bypassTunDraft: true,
         dynamicRotatingDraft: false,
+        ipv6EnabledDraft: false,
         selectedAccounts: [],
         sourceTab: defaultProxyPoolSourceTab(),
         subUrlDraft: "",
@@ -13919,6 +14201,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       ?.addEventListener("change", (e) => {
         if (modal.kind === "proxy-pool") {
           modal.dynamicRotatingDraft = (e.currentTarget as HTMLInputElement).checked;
+        }
+      });
+    document
+      .querySelector<HTMLInputElement>("#pool-ipv6-checkbox")
+      ?.addEventListener("change", (e) => {
+        if (modal.kind === "proxy-pool") {
+          modal.ipv6EnabledDraft = (e.currentTarget as HTMLInputElement).checked;
         }
       });
     document.querySelectorAll<HTMLButtonElement>("[data-pool-timezone-preset]").forEach((btn) => {
@@ -14132,18 +14421,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         await handleSmartSwitchProvider(targetPid);
       } else if (action === "edit-account") {
         await setModal({
-          kind: "rename",
-          account: acc,
-          draft: acc.autoAlias ? "" : acc.alias,
-          proxyDraft: acc.proxyUrl ?? "",
-          proxyViaRelayDraft: Boolean(acc.proxyViaRelay),
-          proxyPoolIdDraft: acc.proxyPoolId ?? "",
-          proxyPoolNodeIdDraft: acc.proxyPoolNodeId ?? "",
+          ...buildRenameModalDraft(acc),
           timezoneDraft: acc.timezone ?? "",
           localeDraft: acc.locale ?? "",
-          cookieDraft: "",
-          lightweightChat: Boolean(acc.lightweightChat),
-          keepReady: Boolean(acc.keepReady),
         });
       } else if (action === "open-drawer") {
         if (modal.kind !== "none" || state.conflicts.length > 0 || desktopDrawerOpen) return;
@@ -15335,18 +15615,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const acc = state.accounts.find((a) => a.providerId === targetPid && a.uuid === uuid);
       if (acc) {
         await setModal({
-          kind: "rename",
-          account: acc,
-          draft: acc.autoAlias ? "" : acc.alias,
-          proxyDraft: acc.proxyUrl ?? "",
-          proxyViaRelayDraft: Boolean(acc.proxyViaRelay),
-          proxyPoolIdDraft: acc.proxyPoolId ?? "",
-          proxyPoolNodeIdDraft: acc.proxyPoolNodeId ?? "",
+          ...buildRenameModalDraft(acc),
           timezoneDraft: acc.timezone ?? "",
           localeDraft: acc.locale ?? "",
-          cookieDraft: "",
-          lightweightChat: Boolean(acc.lightweightChat),
-          keepReady: Boolean(acc.keepReady),
         });
       }
     });
@@ -16085,9 +16356,144 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector<HTMLInputElement>("#modal-proxy-via-relay-toggle")?.addEventListener("change", (ev) => {
     if (modal.kind !== "add" && modal.kind !== "rename") return;
     modal.proxyViaRelayDraft = (ev.currentTarget as HTMLInputElement).checked;
-    modal.proxyTestResult = null;
+    if (modal.kind === "rename") invalidateRenameProxyTest(modal);
+    else modal.proxyTestResult = null;
     modal.error = undefined;
     render();
+  });
+
+  // ---- 账号设置抽屉（rename）专用交互 ----
+  document.querySelectorAll<HTMLElement>("[data-account-drawer-close]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (isModalCloseBlocked(modal)) return;
+      await closeCurrentModal();
+    });
+  });
+  document.querySelector("#alma-rail-settings-btn")?.addEventListener("click", () => {
+    document.querySelector<HTMLElement>("#settings-btn")?.click();
+  });
+  document.querySelector("#stage-theme-toggle-btn")?.addEventListener("click", () => {
+    document.querySelector<HTMLElement>("#theme-toggle-btn")?.click();
+  });
+  document.querySelector("#stage-research-btn")?.addEventListener("click", async () => {
+    await setModal({ kind: "research" });
+  });
+  document.querySelectorAll<HTMLElement>("[data-open-account-settings]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const pid = btn.dataset.providerId as ProviderId | undefined;
+      const uuid = btn.dataset.settingsUuid;
+      if (!pid || !uuid) return;
+      const acc = state.accounts.find((a) => a.providerId === pid && a.uuid === uuid);
+      if (!acc) return;
+      await setModal(buildRenameModalDraft(acc));
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-account-proxy-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "rename" || modal.saving || modal.proxyTesting) return;
+      const nextMode = btn.dataset.accountProxyMode as "pool" | "manual" | "system" | undefined;
+      if (!nextMode) return;
+      if (modal.proxyModeDraft === nextMode) return;
+      modal.proxyModeDraft = nextMode;
+      if (nextMode === "pool" && !(modal.proxyPoolIdDraft ?? "").trim()) {
+        const firstPool = (snapshot?.proxyPools ?? [])[0];
+        if (firstPool) modal.proxyPoolIdDraft = firstPool.id;
+      }
+      invalidateRenameProxyTest(modal);
+      modal.error = undefined;
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-account-color]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "rename" || modal.saving) return;
+      const value = btn.dataset.accountColor ?? "";
+      modal.colorDraft = normalizeAccountColor(value) ?? "";
+      render();
+    });
+  });
+  document.querySelector<HTMLSelectElement>("#account-pool-select")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "rename" || modal.saving) return;
+    modal.proxyPoolIdDraft = (ev.currentTarget as HTMLSelectElement).value;
+    modal.proxyPoolNodeIdDraft = "";
+    invalidateRenameProxyTest(modal);
+    modal.error = undefined;
+    render();
+  });
+  document.querySelector<HTMLSelectElement>("#account-pool-node-select")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "rename" || modal.saving) return;
+    modal.proxyPoolNodeIdDraft = (ev.currentTarget as HTMLSelectElement).value;
+    invalidateRenameProxyTest(modal);
+    modal.error = undefined;
+    render();
+  });
+  document.querySelector<HTMLInputElement>("#env-auto-align-toggle")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "rename" || modal.saving) return;
+    modal.proxyAutoAlignDraft = (ev.currentTarget as HTMLInputElement).checked;
+    render();
+  });
+  document.querySelector<HTMLInputElement>("#env-webrtc-toggle")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "rename" || modal.saving) return;
+    modal.webrtcGuardDraft = (ev.currentTarget as HTMLInputElement).checked;
+    render();
+  });
+  document.querySelector<HTMLInputElement>("#env-ipv6-toggle")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "rename" || modal.saving) return;
+    modal.proxyBlockIpv6Draft = (ev.currentTarget as HTMLInputElement).checked;
+    render();
+  });
+  document.querySelector("#env-detect-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "rename") return;
+    void runAccountEnvironmentDetect(modal);
+  });
+  document.querySelector("#env-reset-fingerprint-btn")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (currentModal.kind !== "rename" || currentModal.saving || currentModal.envResetting) return;
+    currentModal.envResetting = true;
+    currentModal.envError = null;
+    render();
+    try {
+      const nextSnap = await invoke<ManagerSnapshot>("reset_account_fingerprint", {
+        providerId: currentModal.account.providerId,
+        uuid: currentModal.account.uuid,
+      });
+      snapshot = nextSnap;
+      currentModal.envResetting = false;
+      await runAccountEnvironmentDetect(currentModal);
+    } catch (err) {
+      if (modal === currentModal) currentModal.envError = String(err);
+      currentModal.envResetting = false;
+      if (modal === currentModal) render();
+    }
+  });
+  document.querySelector("#env-align-btn")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (currentModal.kind !== "rename" || currentModal.saving || currentModal.envAligning) return;
+    currentModal.envAligning = true;
+    currentModal.envError = null;
+    render();
+    try {
+      const nextSnap = await invoke<ManagerSnapshot>("apply_account_environment_alignment", {
+        providerId: currentModal.account.providerId,
+        uuid: currentModal.account.uuid,
+      });
+      snapshot = nextSnap;
+      const updated = snapshot.accounts.find(
+        (a) =>
+          a.providerId === currentModal.account.providerId &&
+          a.uuid === currentModal.account.uuid
+      );
+      if (updated) {
+        currentModal.timezoneDraft = updated.timezone ?? "";
+        currentModal["localeDraft"] = updated.locale ?? "";
+      }
+    } catch (err) {
+      if (modal === currentModal) currentModal.envError = String(err);
+    } finally {
+      currentModal.envAligning = false;
+      if (modal === currentModal) render();
+    }
   });
 
   document.querySelector("#proxy-rotate-session-btn")?.addEventListener("click", async () => {
@@ -16140,20 +16546,35 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     currentModal.error = undefined;
     render();
     try {
+      const testMode: "pool" | "manual" | "system" =
+        currentModal.kind === "rename" && currentModal.proxyModeDraft
+          ? currentModal.proxyModeDraft
+          : currentModal.proxyPoolIdDraft.trim()
+            ? "pool"
+            : currentModal.proxyDraft.trim()
+              ? "manual"
+              : "system";
       const res = await invoke<ProxyTestResult>("test_account_proxy", {
         providerId: pid,
-        proxyUrl: currentModal.proxyDraft.trim(),
+        proxyUrl: testMode === "manual" ? currentModal.proxyDraft.trim() : "",
         accountUuid: currentModal.kind === "rename" ? currentModal.account.uuid : null,
-        proxyPoolId: currentModal.proxyPoolIdDraft.trim() || null,
-        proxyPoolNodeId: currentModal.proxyPoolNodeIdDraft.trim() || null,
-        proxyViaRelay: Boolean(currentModal.proxyViaRelayDraft),
+        proxyPoolId: testMode === "pool" ? currentModal.proxyPoolIdDraft.trim() || null : null,
+        proxyPoolNodeId:
+          testMode === "pool" ? currentModal.proxyPoolNodeIdDraft.trim() || null : null,
+        proxyViaRelay: testMode === "manual" ? Boolean(currentModal.proxyViaRelayDraft) : false,
       });
       if (modal === currentModal) {
         currentModal.proxyTestResult = res;
+        if (currentModal.kind === "rename") {
+          currentModal.proxyTestedOk = isProxyProbePass(res);
+          currentModal.proxyTestedSignature = currentRenameProxySignature(currentModal);
+          currentModal.proxyProbeToken = res.probeToken ?? null;
+        }
       }
     } catch (err) {
       if (modal === currentModal) {
         currentModal.error = String(err);
+        if (currentModal.kind === "rename") invalidateRenameProxyTest(currentModal);
       }
     } finally {
       currentModal.proxyTesting = false;
@@ -17498,7 +17919,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (modal.kind === "add" || modal.kind === "rename") {
           if (input.id === "modal-proxy-input") {
             modal.proxyDraft = input.value;
-            modal.proxyTestResult = null;
+            if (modal.kind === "rename") invalidateRenameProxyTest(modal);
+            else modal.proxyTestResult = null;
             document.querySelector("#proxy-test-result")?.remove();
             // 同出口风险预警随输入实时局部刷新（不整屏重绘，保持焦点与光标）。
             refreshModalSameExitWarnSlot();
@@ -17549,6 +17971,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
+  document.querySelector<HTMLInputElement>("#account-tags-input")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "rename") return;
+    modal.tagsDraft = (ev.currentTarget as HTMLInputElement).value;
+    if (modal.error) {
+      modal.error = undefined;
+      document.querySelector("#modal-error-box")?.remove();
+    }
+  });
+
   document.querySelector("#modal-cancel-btn")?.addEventListener("click", async () => {
     if (isModalCloseBlocked(modal)) return;
     await closeCurrentModal();
@@ -17583,8 +18014,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       try {
         const rawCookies = (currentModal.cookieDraft ?? "").trim();
         const proxyViaRelay = supportsProxy && !proxyPoolId ? Boolean(currentModal.proxyViaRelayDraft) : undefined;
-        saved = currentModal.kind === "add"
-          ? await callCommand("add_account", {
+        if (currentModal.kind === "add") {
+          saved = await callCommand("add_account", {
             providerId: currentModal.providerId,
             alias,
             proxyUrl: proxyUrl ?? "",
@@ -17594,28 +18025,30 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             proxyPoolId: proxyPoolId || undefined,
             proxyPoolNodeId: proxyPoolNodeId || undefined,
             proxyViaRelay,
-          })
-          : await callCommand("rename_account", {
+          });
+        } else if (currentModal.kind === "rename") {
+          saved = await saveRenameAccountDrawer(currentModal, {
+            alias,
+            timezone,
+            locale,
+            supportsProxy,
+            proxyPoolId,
+            proxyPoolNodeId,
+            proxyUrl,
+            proxyViaRelay,
+          });
+          /*
+          旧版编辑保存入口已迁移到 save_account_workspace_settings（代理三模式 + 环境字段 + 测活门禁）；
+          旧参数形态留档对照：
+          await callCommand("rename_account", {
             providerId: currentModal.account.providerId,
             uuid: currentModal.account.uuid,
             alias,
-            proxyUrl: proxyUrl ?? "",
             timezone,
-            // 空串表示清空（后端语义与 timezone 一致）；null 表示不修改。
             locale,
-            proxyPoolId: supportsProxy ? proxyPoolId ?? "" : undefined,
-            proxyPoolNodeId: supportsProxy ? proxyPoolNodeId ?? "" : undefined,
-            proxyViaRelay,
-            lightweightChat:
-              currentModal.account.providerId === "hark" ||
-              currentModal.account.providerId === "muse" ||
-              currentModal.account.providerId === "dot"
-                ? Boolean(currentModal.lightweightChat)
-                : null,
-            keepReady: !isMobilePlatform(state.platform)
-              ? Boolean(currentModal.keepReady)
-              : null,
           });
+          */
+        }
       } finally {
         currentModal.saving = false;
         if (modal === currentModal && !saved) {
@@ -17826,6 +18259,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             currentModal.subNodes.length > 0 ? currentModal.subNodes : null,
           bypassTun: currentModal.bypassTunDraft,
           dynamicRotating: currentModal.dynamicRotatingDraft,
+          ipv6Enabled: Boolean(currentModal.ipv6EnabledDraft),
         });
       } finally {
         currentModal.saving = false;

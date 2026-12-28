@@ -2103,6 +2103,7 @@ pub async fn verify_and_configure_windows_webview(
   expected_dir: &Path,
   timezone: Option<&str>,
   locale: Option<&str>,
+  fingerprint_js: Option<&str>,
 ) -> Result<(), String> {
   use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
 
@@ -2118,7 +2119,8 @@ pub async fn verify_and_configure_windows_webview(
 
   // 链路第 2 步（可选）：Emulation.setLocaleOverride。旧版 WebView2 运行时不支持时
   // 仅记录日志，不阻断页面打开。
-  fn apply_locale_override(core: ICoreWebView2, tx_slot: TxSlot, params_json: Option<String>) {
+  // 链路第 3 步：Page.addScriptToEvaluateOnNewDocument 注入稳定指纹脚本（失败不阻断）。
+  fn apply_fingerprint_script(core: ICoreWebView2, tx_slot: TxSlot, params_json: Option<String>) {
     use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
     use windows::core::{HSTRING, PCWSTR};
 
@@ -2126,15 +2128,48 @@ pub async fn verify_and_configure_windows_webview(
       send_outcome(&tx_slot, Ok(()));
       return;
     };
-    let method_w = HSTRING::from("Emulation.setLocaleOverride");
+    let method_w = HSTRING::from("Page.addScriptToEvaluateOnNewDocument");
     let params_w = HSTRING::from(params_json);
     let tx_cb = std::sync::Arc::clone(&tx_slot);
     let handler =
       CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |err_code, _res_json| {
         if err_code.is_err() {
-          crate::applog!("[webview] Emulation.setLocaleOverride 不可用（{err_code:?}），已忽略语言覆写");
+          crate::applog!("[webview] Page.addScriptToEvaluateOnNewDocument 不可用（{err_code:?}），已忽略指纹注入");
         }
         send_outcome(&tx_cb, Ok(()));
+        Ok(())
+      }));
+    let method_ptr = PCWSTR(method_w.as_ptr());
+    let params_ptr = PCWSTR(params_w.as_ptr());
+    if let Err(e) = unsafe { core.CallDevToolsProtocolMethod(method_ptr, params_ptr, &handler) } {
+      crate::applog!("[webview] 调用 WebView2 指纹注入接口失败（{e}），已忽略指纹注入");
+      send_outcome(&tx_slot, Ok(()));
+    }
+  }
+
+  fn apply_locale_override(
+    core: ICoreWebView2,
+    tx_slot: TxSlot,
+    params_json: Option<String>,
+    fingerprint_params_json: Option<String>,
+  ) {
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use windows::core::{HSTRING, PCWSTR};
+
+    let Some(params_json) = params_json else {
+      apply_fingerprint_script(core, tx_slot, fingerprint_params_json);
+      return;
+    };
+    let method_w = HSTRING::from("Emulation.setLocaleOverride");
+    let params_w = HSTRING::from(params_json);
+    let tx_cb = std::sync::Arc::clone(&tx_slot);
+    let core_next = core.clone();
+    let handler =
+      CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |err_code, _res_json| {
+        if err_code.is_err() {
+          crate::applog!("[webview] Emulation.setLocaleOverride 不可用（{err_code:?}），已忽略语言覆写");
+        }
+        apply_fingerprint_script(core_next, tx_cb, fingerprint_params_json);
         Ok(())
       }));
     let method_ptr = PCWSTR(method_w.as_ptr());
@@ -2152,6 +2187,7 @@ pub async fn verify_and_configure_windows_webview(
     tx_slot: TxSlot,
     params_json: String,
     locale_params_json: Option<String>,
+    fingerprint_params_json: Option<String>,
   ) {
     use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
     use windows::core::{HSTRING, PCWSTR};
@@ -2163,7 +2199,7 @@ pub async fn verify_and_configure_windows_webview(
     let handler =
       CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |err_code, _res_json| {
         if err_code.is_ok() {
-          apply_locale_override(core_next, tx_cb, locale_params_json);
+          apply_locale_override(core_next, tx_cb, locale_params_json, fingerprint_params_json);
         } else {
           send_outcome(&tx_cb, Err(format!("设置 WebView2 时区失败: {err_code:?}")));
         }
@@ -2186,6 +2222,10 @@ pub async fn verify_and_configure_windows_webview(
     .map(str::trim)
     .filter(|s| !s.is_empty())
     .map(|loc| serde_json::json!({ "locale": loc }).to_string());
+  let fingerprint_params_json = fingerprint_js
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(|script| serde_json::json!({ "source": script }).to_string());
   let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
   let tx_slot: TxSlot = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
 
@@ -2245,10 +2285,12 @@ pub async fn verify_and_configure_windows_webview(
 
       match (tz_params_json, locale_params_json) {
         (Some(tz_params), locale_params) => {
-          apply_timezone_override(core, tx_slot, tz_params, locale_params)
+          apply_timezone_override(core, tx_slot, tz_params, locale_params, fingerprint_params_json)
         }
-        (None, Some(loc_params)) => apply_locale_override(core, tx_slot, Some(loc_params)),
-        (None, None) => send_outcome(&tx_slot, Ok(())),
+        (None, Some(loc_params)) => {
+          apply_locale_override(core, tx_slot, Some(loc_params), fingerprint_params_json)
+        }
+        (None, None) => apply_fingerprint_script(core, tx_slot, fingerprint_params_json),
       }
     })
     .map_err(|e| format!("访问 Windows WebView2 失败: {e}"))?;
@@ -4471,6 +4513,12 @@ pub struct ProxyTestResult {
   pub exit_location: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub route_label: Option<String>,
+  /// 实际使用的代理协议（http / socks5 / system）。
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub protocol: Option<String>,
+  /// 通过测活后用于保存门禁的配置指纹令牌。
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub probe_token: Option<String>,
 }
 
 pub fn new_reqwest_client_builder() -> reqwest::ClientBuilder {
@@ -4625,6 +4673,8 @@ where
         exit_ip: None,
         exit_location: None,
         route_label: None,
+        protocol: None,
+        probe_token: None,
       });
     }
   };
@@ -4659,6 +4709,8 @@ where
       exit_ip: None,
       exit_location: None,
       route_label: None,
+      protocol: None,
+      probe_token: None,
     });
   }
 
@@ -4688,6 +4740,8 @@ where
         exit_ip: None,
         exit_location: None,
         route_label: None,
+        protocol: None,
+        probe_token: None,
       });
     }
   }
@@ -4704,6 +4758,8 @@ where
     exit_ip: None,
     exit_location: None,
     route_label: None,
+    protocol: None,
+    probe_token: None,
   })
 }
 
@@ -4759,6 +4815,8 @@ async fn probe_generate_204(
           exit_ip: None,
           exit_location: None,
           route_label: None,
+          protocol: None,
+          probe_token: None,
         },
         true,
       );
@@ -4786,6 +4844,8 @@ async fn probe_generate_204(
       exit_ip: None,
       exit_location: None,
       route_label: None,
+      protocol: None,
+      probe_token: None,
     },
     code != 407,
   )
