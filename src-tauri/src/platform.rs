@@ -2843,9 +2843,9 @@ pub async fn write_macos_cookies_to_store(
         return;
       }
 
-      let ns_array = NSArray::from_retained_slice(&ns_cookies);
       let sender_cell = RefCell::new(Some(sender));
       let cookie_store_for_set = cookie_store.clone();
+      let cookies_shared = std::rc::Rc::new(RefCell::new(ns_cookies));
       let set_all_cb = block2::RcBlock::new(move |existing: NonNull<NSArray<NSHTTPCookie>>| {
         for old in unsafe { existing.as_ref() }.to_vec() {
           let old_name = old.name().to_string();
@@ -2857,13 +2857,38 @@ pub async fn write_macos_cookies_to_store(
             unsafe { cookie_store_for_set.deleteCookie_completionHandler(&old, None) };
           }
         }
-        let sender_done = RefCell::new(sender_cell.borrow_mut().take());
-        let done_cb = block2::RcBlock::new(move || {
-          if let Some(tx) = sender_done.borrow_mut().take() {
-            let _ = tx.send(Ok(()));
+        // WKHTTPCookieStore 在 macOS 上不提供 setCookies:completionHandler:（仅 iOS），
+        // 逐条调用 setCookie:completionHandler: 并在全部完成后发送完成信号。
+        use std::rc::Rc;
+        let pending = Rc::clone(&cookies_shared);
+        let done_sender = Rc::new(RefCell::new(sender_cell.borrow_mut().take()));
+        let store_for_next = cookie_store_for_set.clone();
+        let step_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let step_fn: Rc<dyn Fn()> = Rc::new({
+          let pending = Rc::clone(&pending);
+          let done_sender = Rc::clone(&done_sender);
+          let step_slot = Rc::clone(&step_slot);
+          move || {
+            let next = { pending.borrow_mut().pop() };
+            if let Some(ck) = next {
+              let slot_for_cb = Rc::clone(&step_slot);
+              let cb = block2::RcBlock::new(move || {
+                let next_fn = slot_for_cb.borrow().clone();
+                if let Some(f) = next_fn {
+                  f();
+                }
+              });
+              unsafe { store_for_next.setCookie_completionHandler(&ck, Some(&cb)) };
+            } else {
+              step_slot.borrow_mut().take();
+              if let Some(tx) = done_sender.borrow_mut().take() {
+                let _ = tx.send(Ok(()));
+              }
+            }
           }
         });
-        unsafe { cookie_store_for_set.setCookies_completionHandler(&ns_array, Some(&done_cb)) };
+        *step_slot.borrow_mut() = Some(Rc::clone(&step_fn));
+        step_fn();
       });
       unsafe { cookie_store.getAllCookies(&set_all_cb) };
     })
