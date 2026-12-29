@@ -353,9 +353,8 @@ jobs:
           save-if: ${{ github.ref_type == 'branch' }}
       - name: Ensure iOS CLI dependencies
         run: |
-          for pkg in xcodegen libimobiledevice cocoapods; do
-            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
-          done
+          command -v xcodegen >/dev/null 2>&1 || HOMEBREW_NO_INSTALL_UPGRADE=1 brew install xcodegen
+          command -v pod >/dev/null 2>&1 || gem install cocoapods --no-document
       - run: npm ci
       - name: Build unsigned iOS IPA
         run: bash scripts/build-ios-ipa.sh
