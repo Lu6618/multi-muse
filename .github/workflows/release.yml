@@ -331,7 +331,7 @@ jobs:
       inputs.platforms == 'all' ||
       inputs.platforms == 'ios'
     runs-on: macos-15-intel
-    timeout-minutes: 60
+    timeout-minutes: 240
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
       IPHONEOS_DEPLOYMENT_TARGET: "16.0"
